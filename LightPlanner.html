@@ -1,0 +1,1279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Light Planner — Rembrandt</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+body{margin:0;display:flex;height:100vh;font:13px -apple-system,system-ui,sans-serif;background:#111;color:#ddd;overflow:hidden}
+#view{flex:1;position:relative;min-width:0}
+#view>canvas{display:block}
+#pv{position:absolute;right:12px;bottom:12px;border:1px solid #777;background:#000}
+#pv canvas{display:block}
+#pv span{position:absolute;left:6px;top:4px;font-size:11px;text-shadow:0 0 3px #000}
+#hint{position:absolute;left:12px;top:10px;color:#999;pointer-events:none;max-width:340px;line-height:1.5}
+aside{width:300px;padding:12px;overflow-y:auto;background:#1b1b1d;border-left:1px solid #333;flex-shrink:0}
+h3{margin:16px 0 6px;font-size:11px;text-transform:uppercase;color:#888;letter-spacing:.08em}
+h3:first-child{margin-top:0}
+label{display:block;margin:7px 0}
+label b{float:right;font-weight:400;color:#aaa}
+input[type=range]{width:100%}
+input[type=text],select{width:100%;margin-bottom:5px;background:#262629;color:#ddd;border:1px solid #444;border-radius:5px;padding:5px}
+button{background:#2e2e33;color:#eee;border:1px solid #484850;border-radius:5px;padding:5px 9px;margin:0 4px 4px 0;cursor:pointer}
+button.on{background:#3b6fd8;border-color:#3b6fd8}
+button:disabled{opacity:.4;cursor:default}
+.preset-row{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}
+.preset-row button{margin:0}
+</style>
+</head>
+<body>
+<div id="view">
+  <div id="hint">Drag lights, camera, furniture and the green ring. Click a joint dot to pose. Drag empty space to orbit.</div>
+  <div id="pv"><span>Camera view</span></div>
+</div>
+<aside>
+  <h3>Lights</h3>
+  <div id="list"></div>
+  <button id="add">+ Add light</button>
+  <button id="del">Remove</button>
+  <div class="preset-row" id="lightPresets"></div>
+  <div id="lightUI"></div>
+
+  <h3>Camera</h3>
+  <div id="camUI"></div>
+
+  <h3>Model pose</h3>
+  <div id="modelUI"></div>
+
+  <h3>Furniture &amp; grip</h3>
+  <div id="propUI"></div>
+
+  <h3>Room</h3>
+  <div id="sceneUI"></div>
+
+  <h3>File</h3>
+  <button id="save">Save setup</button>
+  <button id="open">Open</button>
+  <button id="plan">Export top-down plan</button>
+  <button id="reset">Reset</button>
+  <input id="file" type="file" accept=".json" hidden>
+</aside>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Constants
+// ─────────────────────────────────────────────────────────────────────────────
+const MAX_LIGHTS = 3;
+const MAX_PROPS = 15;
+const STORAGE_KEY = 'lightplanner-rembrandt-v1';
+const SUBJECT_HEIGHT = 1.75;   // metres
+const SENSOR_WIDTH = 36;       // full-frame 36mm
+const SENSOR_HEIGHT = 24;
+
+// Joint names → display labels
+const JOINTS = {
+  head: 'Head', neck: 'Neck', chest: 'Chest', spine: 'Waist', hips: 'Hips',
+  upperarm_L: 'Left shoulder', forearm_L: 'Left elbow', hand_L: 'Left wrist',
+  upperarm_R: 'Right shoulder', forearm_R: 'Right elbow', hand_R: 'Right wrist',
+  thigh_L: 'Left hip', shin_L: 'Left knee', foot_L: 'Left ankle',
+  thigh_R: 'Right hip', shin_R: 'Right knee', foot_R: 'Right ankle',
+};
+
+const PROP_TYPES = {
+  chair: 'Chair', sofa: 'Sofa', table: 'Table', shelf: 'Bookshelf',
+  plant: 'Plant', lamp: 'Floor lamp', bounce: 'White board', flag: 'Black flag',
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// State
+// ─────────────────────────────────────────────────────────────────────────────
+function aimAt(obj, tx, ty, tz) {
+  const dx = tx - obj.x, dz = tz - obj.z;
+  obj.pan = Math.round(Math.atan2(dx, dz) * 180 / Math.PI);
+  obj.tilt = Math.round(Math.atan2(ty - obj.y, Math.hypot(dx, dz)) * 180 / Math.PI);
+  return obj;
+}
+
+function defaultState() {
+  const cam = aimAt({ x: 0, z: 2.6, y: 1.5, focal: 50 }, 0, 1.5, 0);
+  return {
+    room: { w: 5, d: 5, h: 3 },
+    fill: 0.08,
+    wb: 5600,
+    person: { x: 0, z: 0, turn: 0, lift: 0 },
+    pose: {},
+    joints: true,
+    camera: cam,
+    props: [],
+    lights: [
+      // Rembrandt key: 45° to the side, slightly above eye level, aimed at the face
+      aimAt({ name: 'Key (Rembrandt)', x: -1.6, z: 1.4, y: 2.1, power: 70, kelvin: 3400, beam: 50, soft: 3, on: true }, 0, 1.6, 0),
+      // Very low fill on the shadow side to keep detail but preserve the triangle
+      aimAt({ name: 'Fill', x: 1.8, z: 1.6, y: 1.5, power: 8, kelvin: 5600, beam: 80, soft: 12, on: true }, 0, 1.4, 0),
+      // Back / hair light
+      aimAt({ name: 'Back', x: 1.2, z: -1.8, y: 2.4, power: 40, kelvin: 4300, beam: 45, soft: 2, on: true }, 0, 1.6, 0),
+    ],
+  };
+}
+
+function sanitize(raw) {
+  const d = defaultState();
+  const num = (v, fallback, lo, hi) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+  if (!raw || typeof raw !== 'object') return d;
+  const r = raw.room || {}, c = raw.camera || {}, p = raw.person || {};
+  d.room = { w: num(r.w, 5, 2, 12), d: num(r.d, 5, 2, 12), h: num(r.h, 3, 2, 5) };
+  d.fill = num(raw.fill, d.fill, 0, 1);
+  d.wb = num(raw.wb, d.wb, 2500, 8000);
+  d.joints = raw.joints !== false;
+  d.person = { x: num(p.x, 0, -6, 6), z: num(p.z, 0, -6, 6), turn: num(p.turn, 0, -180, 180), lift: num(p.lift, 0, -1, 1) };
+  for (const j of Object.keys(JOINTS)) {
+    const v = raw.pose?.[j];
+    if (Array.isArray(v)) d.pose[j] = [0, 1, 2].map(k => num(v[k], 0, -180, 180));
+  }
+  const aim = (o, src, defY) => {
+    const h = aimAt(o, d.person.x, defY + d.person.lift, d.person.z);
+    return Object.assign(o, {
+      pan: num(src?.pan, h.pan, -180, 180),
+      tilt: num(src?.tilt, h.tilt, -85, 85),
+    });
+  };
+  d.camera = aim(
+    { x: num(c.x, 0, -6, 6), z: num(c.z, 2.6, -6, 6), y: num(c.y, 1.5, 0.2, 3), focal: num(c.focal, 50, 14, 135) },
+    c, 1.5);
+  if (Array.isArray(raw.props)) {
+    d.props = raw.props
+      .filter(o => Object.hasOwn(PROP_TYPES, o?.type))
+      .slice(0, MAX_PROPS)
+      .map(o => ({ type: o.type, x: num(o.x, 0, -6, 6), z: num(o.z, 0, -6, 6), rot: num(o.rot, 0, -180, 180) }));
+  }
+  if (Array.isArray(raw.lights)) {
+    d.lights = raw.lights.slice(0, MAX_LIGHTS).map((o, i) => aim({
+      name: String(o?.name ?? `Light ${i + 1}`).slice(0, 40),
+      x: num(o?.x, -1 + i, -6, 6),
+      z: num(o?.z, 1, -6, 6),
+      y: num(o?.y, 2, 0.2, 4.8),
+      power: num(o?.power, 50, 0, 100),
+      kelvin: num(o?.kelvin, 5600, 2500, 8000),
+      beam: num(o?.beam, 60, 10, 120),
+      soft: num(o?.soft, 4, 0, 12),
+      on: o?.on !== false,
+    }, o, 1.4));
+  }
+  return d;
+}
+
+let state;
+try { state = sanitize(JSON.parse(localStorage.getItem(STORAGE_KEY))); }
+catch { state = defaultState(); }
+
+let selectedLight = 0;
+let selectedJoint = 'upperarm_L';
+let selectedProp = -1;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Colour temperature → RGB
+// ─────────────────────────────────────────────────────────────────────────────
+function kelvinToRGB(kelvin) {
+  const t = kelvin / 100;
+  const clamp = v => Math.min(255, Math.max(0, v)) / 255;
+  const r = t <= 66 ? 255 : 329.7 * Math.pow(t - 60, -0.1332);
+  const g = t <= 66 ? 99.47 * Math.log(t) - 161.12 : 288.12 * Math.pow(t - 60, -0.0755);
+  const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.52 * Math.log(t - 10) - 305.04;
+  return [clamp(r), clamp(g), clamp(b)];
+}
+
+function lightColor(kelvin) {
+  const c = kelvinToRGB(kelvin);
+  const wb = kelvinToRGB(state.wb);
+  const ratio = c.map((v, i) => v / (wb[i] || 1));
+  const max = Math.max(...ratio);
+  return new THREE.Color().setRGB(ratio[0] / max, ratio[1] / max, ratio[2] / max, THREE.SRGBColorSpace);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Renderer / scene / cameras
+// ─────────────────────────────────────────────────────────────────────────────
+const viewEl = document.getElementById('view');
+const pvEl = document.getElementById('pv');
+
+function makeRenderer(container) {
+  const r = new THREE.WebGLRenderer({ antialias: true });
+  r.setPixelRatio(Math.min(devicePixelRatio, 2));
+  r.shadowMap.enabled = true;
+  r.shadowMap.type = THREE.PCFSoftShadowMap;
+  r.toneMapping = THREE.ACESFilmicToneMapping;
+  container.appendChild(r.domElement);
+  return r;
+}
+
+const renderer = makeRenderer(viewEl);
+const previewRenderer = makeRenderer(pvEl);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0b0d);
+
+const orbitCamera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+orbitCamera.position.set(3.5, 4.2, 5.5);
+orbitCamera.layers.enable(1);
+
+const shotCamera = new THREE.PerspectiveCamera(30, 16 / 9, 0.1, 100);
+
+const orbit = new OrbitControls(orbitCamera, renderer.domElement);
+orbit.target.set(0, 1, 0);
+orbit.maxPolarAngle = Math.PI / 2.05;
+
+const ambient = new THREE.AmbientLight(0xffffff, 0.2);
+ambient.layers.enable(1);
+scene.add(ambient);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Materials & mesh helpers
+// ─────────────────────────────────────────────────────────────────────────────
+const mat = (color, opts = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.85, ...opts });
+
+function addMesh(geo, material, parent, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Room
+// ─────────────────────────────────────────────────────────────────────────────
+const roomGroup = new THREE.Group();
+scene.add(roomGroup);
+
+function buildRoom() {
+  roomGroup.children.forEach(c => { c.geometry?.dispose(); });
+  roomGroup.clear();
+  const { w, d, h } = state.room;
+  const floorMat = mat(0x8a8a8a);
+  const wallMat = mat(0x5a5a5a);
+  addMesh(new THREE.BoxGeometry(w, 0.05, d), mat(0x555555), roomGroup, 0, -0.025, 0);
+  const wall = (width, x, z, ry) => {
+    const m = addMesh(new THREE.BoxGeometry(width, h, 0.02), wallMat, roomGroup, x, h / 2, z);
+    m.rotation.y = ry;
+  };
+  wall(w, 0, -d / 2, 0);
+  wall(d, -w / 2, 0, Math.PI / 2);
+  wall(d, w / 2, 0, -Math.PI / 2);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Procedural human model
+// Built from primitives with anatomically-inspired proportions.
+// The face is sculpted (brow, nose, cheekbones, chin, jaw) so that a
+// 45° key light produces the Rembrandt triangle on the shadow-side cheek.
+// ─────────────────────────────────────────────────────────────────────────────
+const personGroup = new THREE.Group();
+scene.add(personGroup);
+
+const bones = {};       // name → { bone, rest, parentWorldQuat }
+let hipHeight = 0.9;    // world Y of the left thigh joint (for sitting)
+const jointMarkers = [];
+
+const SKIN = 0xc8a08a;
+const skinMat = mat(SKIN, { roughness: 0.65 });
+const clothMat = mat(0x2a2a35, { roughness: 0.95 });
+const hairMat = mat(0x1a1a1a, { roughness: 0.9 });
+const eyeWhiteMat = mat(0xf0f0f0, { roughness: 0.3 });
+const irisMat = mat(0x3a2a1a, { roughness: 0.2 });
+const lipMat = mat(0x9a5a4a, { roughness: 0.6 });
+
+function makeBone(name, parent, x, y, z) {
+  const b = new THREE.Bone();
+  b.name = name;
+  b.position.set(x, y, z);
+  parent.add(b);
+  return b;
+}
+
+function buildHuman() {
+  // Clear previous
+  personGroup.children.forEach(c => c.traverse(o => { o.geometry?.dispose(); }));
+  personGroup.clear();
+  for (const k of Object.keys(bones)) delete bones[k];
+  jointMarkers.length = 0;
+
+  const root = new THREE.Group();
+  personGroup.add(root);
+
+  // ── Skeleton hierarchy (Y-up, character faces +Z) ─────────────────────────
+  // Proportions for a ~1.75 m adult, head height ≈ 1/7.5 of total height.
+  const hips = makeBone('hips', root, 0, 0.95, 0);
+  const spine = makeBone('spine', hips, 0, 0.12, 0);
+  const chest = makeBone('chest', spine, 0, 0.18, 0);
+  const neck  = makeBone('neck',  chest, 0, 0.22, 0);
+  const head  = makeBone('head',  neck,  0, 0.10, 0);
+
+  const shoulderL = makeBone('upperarm_L', chest,  0.20, 0.16, 0);
+  const elbowL    = makeBone('forearm_L', shoulderL, 0, -0.28, 0);
+  const wristL    = makeBone('hand_L',    elbowL,    0, -0.25, 0);
+
+  const shoulderR = makeBone('upperarm_R', chest, -0.20, 0.16, 0);
+  const elbowR    = makeBone('forearm_R', shoulderR, 0, -0.28, 0);
+  const wristR    = makeBone('hand_R',    elbowR,    0, -0.25, 0);
+
+  const hipL = makeBone('thigh_L', hips,  0.10, -0.05, 0);
+  const kneeL = makeBone('shin_L', hipL,  0, -0.42, 0);
+  const ankleL = makeBone('foot_L', kneeL, 0, -0.42, 0);
+
+  const hipR = makeBone('thigh_R', hips, -0.10, -0.05, 0);
+  const kneeR = makeBone('shin_R', hipR,  0, -0.42, 0);
+  const ankleR = makeBone('foot_R', kneeR, 0, -0.42, 0);
+
+  // Rest pose: arms slightly down and out (A-pose), legs straight
+  shoulderL.rotation.z = -0.15;
+  shoulderR.rotation.z =  0.15;
+  hipL.rotation.z =  0.02;
+  hipR.rotation.z = -0.02;
+
+  root.updateMatrixWorld(true);
+
+  // Record rest data for the posing system
+  for (const name of Object.keys(JOINTS)) {
+    const b = root.getObjectByName(name);
+    if (!b) continue;
+    const parentQ = b.parent.getWorldQuaternion(new THREE.Quaternion());
+    bones[name] = { bone: b, rest: b.quaternion.clone(), parentWorldQuat: parentQ };
+  }
+
+  hipHeight = bones.thigh_L.bone.getWorldPosition(new THREE.Vector3()).y - personGroup.position.y;
+
+  // ── Body meshes (attached to bones so they follow posing) ─────────────────
+
+  // Pelvis / hips
+  addMesh(new THREE.BoxGeometry(0.30, 0.18, 0.20), clothMat, hips, 0, 0.02, 0);
+
+  // Torso: tapered box from waist to chest
+  const torsoGeo = new THREE.CylinderGeometry(0.17, 0.14, 0.42, 8);
+  const torso = addMesh(torsoGeo, clothMat, spine, 0, 0.18, 0);
+  torso.scale.z = 0.65; // flatten front-to-back
+
+  // Chest / shoulders
+  const chestMesh = addMesh(new THREE.BoxGeometry(0.40, 0.20, 0.22), clothMat, chest, 0, 0.08, 0);
+  // Shoulder caps
+  addMesh(new THREE.SphereGeometry(0.075, 12, 8), clothMat, chest,  0.20, 0.14, 0);
+  addMesh(new THREE.SphereGeometry(0.075, 12, 8), clothMat, chest, -0.20, 0.14, 0);
+
+  // Neck
+  addMesh(new THREE.CylinderGeometry(0.055, 0.065, 0.12, 8), skinMat, neck, 0, 0.04, 0);
+
+  // ── Head — sculpted for Rembrandt lighting ────────────────────────────────
+  buildHead(head);
+
+  // ── Arms ──────────────────────────────────────────────────────────────────
+  buildArm(shoulderL, elbowL, wristL, 1);
+  buildArm(shoulderR, elbowR, wristR, -1);
+
+  // ── Legs ──────────────────────────────────────────────────────────────────
+  buildLeg(hipL, kneeL, ankleL);
+  buildLeg(hipR, kneeR, ankleR);
+
+  root.traverse(o => {
+    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; o.frustumCulled = false; }
+  });
+
+  // Joint marker dots (layer 1 = visible only in orbit view, not in camera preview)
+  const dotGeo = new THREE.SphereGeometry(0.022, 12, 8);
+  const dotMat = new THREE.MeshBasicMaterial({ color: 0x3570b8, depthTest: false, transparent: true, opacity: 0.85 });
+  for (const name of Object.keys(bones)) {
+    const dot = new THREE.Mesh(dotGeo, dotMat);
+    dot.layers.set(1);
+    dot.renderOrder = 10;
+    dot.userData.joint = name;
+    scene.add(dot);
+    jointMarkers.push(dot);
+  }
+}
+
+function buildHead(headBone) {
+  // Skull — slightly ovoid, wider at cranium, tapering to jaw
+  const skull = addMesh(new THREE.SphereGeometry(0.105, 24, 18), skinMat, headBone, 0, 0.10, 0);
+  skull.scale.set(0.92, 1.05, 1.0);
+
+  // Jaw / chin — tapered box giving a defined chin
+  const jaw = addMesh(new THREE.BoxGeometry(0.13, 0.10, 0.12), skinMat, headBone, 0, 0.015, 0.02);
+  jaw.geometry.translate(0, 0, 0);
+  // Taper the jaw toward the chin
+  const pos = jaw.geometry.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    if (y < 0) {
+      pos.setX(i, pos.getX(i) * 0.7);
+      pos.setZ(i, pos.getZ(i) * 0.85 + 0.01);
+    }
+  }
+  pos.needsUpdate = true;
+  jaw.geometry.computeVertexNormals();
+
+  // Brow ridge — prominent, casts shadow over the eyes (key for Rembrandt)
+  const brow = addMesh(new THREE.BoxGeometry(0.16, 0.025, 0.04), skinMat, headBone, 0, 0.115, 0.085);
+  brow.rotation.x = -0.15;
+
+  // Nose — bridge + tip, casts a shadow diagonally across the cheek
+  const noseBridge = addMesh(new THREE.BoxGeometry(0.025, 0.07, 0.03), skinMat, headBone, 0, 0.075, 0.10);
+  noseBridge.rotation.x = 0.25;
+  const noseTip = addMesh(new THREE.SphereGeometry(0.018, 8, 6), skinMat, headBone, 0, 0.045, 0.115);
+
+  // Cheekbones — prominent zygomatic arches catch the key light
+  const cheekL = addMesh(new THREE.SphereGeometry(0.035, 10, 8), skinMat, headBone,  0.065, 0.055, 0.065);
+  cheekL.scale.set(1, 0.7, 0.8);
+  const cheekR = addMesh(new THREE.SphereGeometry(0.035, 10, 8), skinMat, headBone, -0.065, 0.055, 0.065);
+  cheekR.scale.set(1, 0.7, 0.8);
+
+  // Eyes — set deep under the brow
+  for (const side of [-1, 1]) {
+    const socket = addMesh(new THREE.SphereGeometry(0.022, 10, 8), eyeWhiteMat, headBone, side * 0.038, 0.09, 0.088);
+    socket.scale.z = 0.5;
+    addMesh(new THREE.SphereGeometry(0.010, 8, 6), irisMat, headBone, side * 0.038, 0.09, 0.098);
+  }
+
+  // Lips
+  const lips = addMesh(new THREE.BoxGeometry(0.05, 0.015, 0.02), lipMat, headBone, 0, 0.005, 0.095);
+
+  // Ears
+  for (const side of [-1, 1]) {
+    const ear = addMesh(new THREE.SphereGeometry(0.025, 8, 6), skinMat, headBone, side * 0.10, 0.08, 0);
+    ear.scale.set(0.4, 1, 0.7);
+  }
+
+  // Hair — short, neutral
+  const hair = addMesh(new THREE.SphereGeometry(0.108, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.55), hairMat, headBone, 0, 0.11, -0.005);
+  hair.scale.set(0.95, 1.0, 1.02);
+}
+
+function buildArm(shoulder, elbow, wrist, side) {
+  // Upper arm
+  const upper = addMesh(new THREE.CylinderGeometry(0.045, 0.038, 0.28, 8), clothMat, shoulder, 0, -0.14, 0);
+  // Elbow
+  addMesh(new THREE.SphereGeometry(0.038, 8, 6), clothMat, elbow, 0, 0, 0);
+  // Forearm
+  addMesh(new THREE.CylinderGeometry(0.035, 0.028, 0.25, 8), skinMat, elbow, 0, -0.125, 0);
+  // Hand
+  const hand = addMesh(new THREE.BoxGeometry(0.05, 0.09, 0.025), skinMat, wrist, 0, -0.045, 0);
+}
+
+function buildLeg(hip, knee, ankle) {
+  // Thigh
+  addMesh(new THREE.CylinderGeometry(0.065, 0.05, 0.42, 8), clothMat, hip, 0, -0.21, 0);
+  // Knee
+  addMesh(new THREE.SphereGeometry(0.05, 8, 6), clothMat, knee, 0, 0, 0);
+  // Shin
+  addMesh(new THREE.CylinderGeometry(0.045, 0.035, 0.42, 8), clothMat, knee, 0, -0.21, 0);
+  // Foot
+  const foot = addMesh(new THREE.BoxGeometry(0.08, 0.05, 0.22), mat(0x1a1a1a), ankle, 0, -0.02, 0.06);
+}
+
+buildHuman();
+
+// Green ring on the floor marking the subject position
+const subjectRing = new THREE.Mesh(
+  new THREE.RingGeometry(0.28, 0.32, 48),
+  new THREE.MeshBasicMaterial({ color: 0x3570b8, side: THREE.DoubleSide })
+);
+subjectRing.rotation.x = -Math.PI / 2;
+subjectRing.layers.set(1);
+scene.add(subjectRing);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Posing
+// ─────────────────────────────────────────────────────────────────────────────
+const SPINE_LIKE = ['hips', 'spine', 'chest', 'neck', 'head'];
+
+function applyPose() {
+  const deg = Math.PI / 180;
+  for (const [name, entry] of Object.entries(bones)) {
+    const [rx, ry, rz] = state.pose[name] || [0, 0, 0];
+    const flipX = SPINE_LIKE.includes(name) || name.startsWith('shin') ? 1 : -1;
+    const flipZ = name.endsWith('_R') ? -1 : 1;
+    const e = new THREE.Euler(flipX * rx * deg, ry * deg, flipZ * rz * deg);
+    const q = new THREE.Quaternion().setFromEuler(e);
+    entry.bone.quaternion.copy(entry.parentWorldQuat).invert()
+      .multiply(q).multiply(entry.parentWorldQuat).multiply(entry.rest);
+  }
+}
+
+const POSES = {
+  Stand: {},
+  Relaxed: {
+    hips: [0, 3, 0], spine: [0, -4, 0], head: [5, 6, -10],
+    thigh_R: [6, 6, 8], shin_R: [14, 0, 0],
+    upperarm_L: [-4, 4, 0], forearm_L: [14, 0, 0], forearm_R: [18, 0, 0],
+  },
+  Present: {
+    upperarm_L: [30, 35, 0], forearm_L: [55, 0, 0], hand_L: [10, 0, 0],
+    head: [0, 0, 20], chest: [0, 0, 10],
+  },
+  Walk: {
+    thigh_L: [28, 0, 0], shin_L: [12, 0, 0], thigh_R: [-18, 0, 0], shin_R: [30, 0, 0],
+    upperarm_L: [-20, 13, 0], upperarm_R: [22, 13, 0],
+    forearm_L: [15, 0, 0], forearm_R: [30, 0, 0],
+  },
+  Sit: {
+    thigh_L: [86, 2, 0], thigh_R: [86, 2, 0], shin_L: [86, 0, 0], shin_R: [86, 0, 0],
+    upperarm_L: [18, 6, 0], upperarm_R: [18, 6, 0],
+    forearm_L: [55, -8, 0], forearm_R: [55, -8, 0],
+  },
+};
+
+function setPose(name) {
+  if (state.person.lift < -0.2 && name !== 'Sit') {
+    const a = state.person.turn * Math.PI / 180;
+    state.person.x += Math.sin(a) * 0.7;
+    state.person.z += Math.cos(a) * 0.7;
+  }
+  state.pose = structuredClone(POSES[name]);
+  state.person.lift = 0;
+  if (name === 'Sit') {
+    const dist = p => Math.hypot(p.x - state.person.x, p.z - state.person.z);
+    let seat = state.props
+      .filter(p => p.type === 'chair' || p.type === 'sofa')
+      .sort((a, b) => dist(a) - dist(b))[0];
+    if (!seat && state.props.length < MAX_PROPS) {
+      seat = { type: 'chair', x: state.person.x, z: state.person.z, rot: state.person.turn };
+      state.props.push(seat);
+      buildProps();
+    }
+    if (seat) Object.assign(state.person, { x: seat.x, z: seat.z, turn: seat.rot });
+    state.person.lift = 0.56 - hipHeight;
+  }
+  refreshUI();
+  updateScene();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Furniture props
+// ─────────────────────────────────────────────────────────────────────────────
+const propGroup = new THREE.Group();
+scene.add(propGroup);
+let propObjects = [];
+
+const PROP_FOOTPRINT = {
+  chair: [0.46, 0.5], sofa: [2, 0.8], table: [1.1, 0.65], shelf: [0.94, 0.3],
+  plant: [0.45, 0.45], lamp: [0.45, 0.45], bounce: [0.9, 0.12], flag: [0.9, 0.12],
+};
+
+function buildProp(type) {
+  const g = new THREE.Group();
+  const woodMat = mat(0x7a5a3a, { roughness: 0.6 });
+  const fabricMat = mat(0x4a4a55, { roughness: 0.95 });
+  const metalMat = mat(0x888888, { roughness: 0.4, metalness: 0.6 });
+  const box = (w, h, d, m, x, y, z) => addMesh(new THREE.BoxGeometry(w, h, d), m, g, x, y, z);
+  const cyl = (rt, rb, h, m, x, y, z) => addMesh(new THREE.CylinderGeometry(rt, rb, h, 16), m, g, x, y, z);
+
+  if (type === 'chair') {
+    box(0.46, 0.06, 0.46, woodMat, 0, 0.45, 0);
+    box(0.46, 0.45, 0.05, woodMat, 0, 0.82, -0.23);
+    for (const x of [-0.19, 0.19]) for (const z of [-0.2, 0.19]) cyl(0.022, 0.022, 0.43, woodMat, x, 0.215, z);
+  } else if (type === 'sofa') {
+    box(1.7, 0.28, 0.75, fabricMat, 0, 0.2, -0.02);
+    for (const x of [-0.39, 0.39]) box(0.78, 0.14, 0.62, fabricMat, x, 0.41, 0.04);
+    box(1.7, 0.55, 0.18, fabricMat, 0, 0.6, -0.36);
+    for (const x of [-0.92, 0.92]) box(0.16, 0.56, 0.75, fabricMat, x, 0.34, -0.02);
+  } else if (type === 'table') {
+    box(1.1, 0.05, 0.65, woodMat, 0, 0.73, 0);
+    for (const x of [-0.49, 0.49]) for (const z of [-0.27, 0.27]) cyl(0.028, 0.028, 0.71, metalMat, x, 0.355, z);
+  } else if (type === 'shelf') {
+    for (const x of [-0.45, 0.45]) box(0.04, 1.8, 0.3, woodMat, x, 0.9, 0);
+    for (let i = 0; i < 5; i++) box(0.9, 0.03, 0.3, woodMat, 0, 0.05 + i * 0.435, 0);
+    const bookColors = [0x8a3a3a, 0x2a5a8a, 0x3a7a3a, 0x8a7a2a];
+    for (let r = 0; r < 4; r++) for (let i = 0; i < 9; i++) {
+      const h = 0.2 + ((i * 7 + r * 3) % 5) * 0.02;
+      box(0.05, h, 0.2, mat(bookColors[(i + r) % 4]), -0.34 + i * 0.06, 0.065 + r * 0.435 + h / 2, 0.01);
+    }
+  } else if (type === 'plant') {
+    cyl(0.18, 0.13, 0.32, mat(0xa06a4a), 0, 0.16, 0);
+    const leafMat = mat(0x2a7a3a, { roughness: 0.7 });
+    for (let i = 0; i < 34; i++) {
+      const a = i * 2.4, r = 0.06 + (i % 5) * 0.04;
+      const leaf = addMesh(new THREE.SphereGeometry(0.09, 12, 8), leafMat, g,
+        Math.cos(a) * r, 0.45 + (i % 11) * 0.065, Math.sin(a) * r);
+      leaf.scale.set(1, 0.22, 0.55);
+      leaf.rotation.set(0.5 * Math.sin(a), -a, 0.6);
+    }
+  } else if (type === 'lamp') {
+    cyl(0.17, 0.17, 0.03, metalMat, 0, 0.015, 0);
+    cyl(0.014, 0.014, 1.45, metalMat, 0, 0.74, 0);
+    const shade = addMesh(new THREE.CylinderGeometry(0.15, 0.22, 0.28, 32, 1, true),
+      mat(0xe8d8a8, { emissive: 0x8a7a4a, side: THREE.DoubleSide }), g, 0, 1.55, 0);
+    shade.castShadow = false;
+  } else {
+    // bounce / flag
+    box(0.9, 1.2, 0.04, mat(type === 'flag' ? 0x050505 : 0xf5f5f5, { roughness: 1 }), 0, 1.25, 0);
+    cyl(0.015, 0.015, 0.7, metalMat, 0, 0.35, 0);
+    box(0.5, 0.03, 0.3, metalMat, 0, 0.015, 0);
+  }
+  return g;
+}
+
+function buildProps() {
+  for (const o of propObjects) o.traverse(m => { if (m.isMesh) { m.geometry.dispose(); m.material.dispose(); } });
+  propGroup.clear();
+  propObjects = state.props.map((p, i) => {
+    const obj = buildProp(p.type);
+    obj.traverse(m => m.layers.enable(1));
+    obj.userData.pick = `prop${i}`;
+    propGroup.add(obj);
+    return obj;
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Camera & light gizmos (orbit-view only)
+// ─────────────────────────────────────────────────────────────────────────────
+function makeGizmo(geo, material, parent, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.set(x, y, z);
+  m.layers.set(1);
+  parent.add(m);
+  return m;
+}
+
+// Camera gizmo
+const camGizmo = new THREE.Group();
+const gizmoMat = new THREE.MeshBasicMaterial({ color: 0x3b6fd8 });
+makeGizmo(new THREE.BoxGeometry(0.2, 0.15, 0.14), gizmoMat, camGizmo);
+const camLens = makeGizmo(new THREE.CylinderGeometry(0.05, 0.05, 0.1, 20), gizmoMat, camGizmo, 0, 0, 0.11);
+camLens.rotation.x = Math.PI / 2;
+makeGizmo(new THREE.CylinderGeometry(0.012, 0.012, 1, 8), gizmoMat, camGizmo, 0, 0.5, 0);
+camGizmo.userData.pick = 'camera';
+scene.add(camGizmo);
+
+// Light gizmos
+const lightGizmos = Array.from({ length: MAX_LIGHTS }, (_, i) => {
+  const spot = new THREE.SpotLight(0xffffff, 0, 0, 0.5, 0.2, 2);
+  spot.castShadow = true;
+  spot.shadow.mapSize.set(2048, 2048);
+  spot.shadow.bias = -0.0002;
+  spot.shadow.normalBias = 0.035;
+  spot.shadow.camera.near = 0.3;
+  spot.shadow.camera.far = 20;
+  spot.layers.enable(1);
+  scene.add(spot, spot.target);
+
+  const g = new THREE.Group();
+  const shellMat = new THREE.MeshBasicMaterial({ color: 0x777777 });
+  const head = new THREE.Group();
+  makeGizmo(new THREE.BoxGeometry(0.28, 0.28, 0.1), shellMat, head, 0, 0, -0.08);
+  const faceMat = new THREE.MeshBasicMaterial({ color: 0x777777 });
+  makeGizmo(new THREE.CircleGeometry(0.25, 24), faceMat, head, 0, 0, -0.028);
+  const pole = makeGizmo(new THREE.CylinderGeometry(0.012, 0.012, 1, 8), shellMat, g, 0, 0.5, 0);
+  g.add(head);
+  g.userData.pick = i;
+  scene.add(g);
+  return { spot, group: g, head, pole, face: faceMat, shell: shellMat };
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Scene update
+// ─────────────────────────────────────────────────────────────────────────────
+function clampToRoom(o, margin = 0.2) {
+  const { w, d, h } = state.room;
+  o.x = Math.min(w / 2 - margin, Math.max(-w / 2 + margin, o.x));
+  o.z = Math.min(d / 2 - margin, Math.max(-d / 2 + margin, o.z));
+  if (o.y !== undefined) o.y = Math.min(h - 0.15, o.y);
+}
+
+function directionFromAngles(panDeg, tiltDeg) {
+  const pan = panDeg * Math.PI / 180, tilt = tiltDeg * Math.PI / 180;
+  return new THREE.Vector3(
+    Math.sin(pan) * Math.cos(tilt),
+    Math.sin(tilt),
+    Math.cos(pan) * Math.cos(tilt)
+  );
+}
+
+let renderQueued = false;
+function requestRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    renderer.render(scene, orbitCamera);
+    previewRenderer.render(scene, shotCamera);
+  });
+}
+
+function updateScene() {
+  const { room, camera: cam } = state;
+  clampToRoom(cam);
+  state.lights.forEach(clampToRoom);
+  clampToRoom(state.person, 0.1);
+  state.props.forEach(p => clampToRoom(p, 0.1));
+
+  // Person
+  const p = state.person;
+  personGroup.position.set(p.x, p.lift, p.z);
+  personGroup.rotation.y = THREE.MathUtils.degToRad(p.turn);
+  subjectRing.position.set(p.x, 0.006, p.z);
+  applyPose();
+  personGroup.updateMatrixWorld(true);
+
+  // Joint markers
+  for (const dot of jointMarkers) {
+    const b = bones[dot.userData.joint];
+    if (!b) continue;
+    b.bone.getWorldPosition(dot.position);
+    dot.visible = state.joints;
+    dot.material = dot.userData.joint === selectedJoint
+      ? new THREE.MeshBasicMaterial({ color: 0xffa040, depthTest: false })
+      : new THREE.MeshBasicMaterial({ color: 0x3570b8, depthTest: false, transparent: true, opacity: 0.85 });
+  }
+
+  // Props
+  propObjects.forEach((obj, i) => {
+    const pr = state.props[i];
+    obj.position.set(pr.x, 0, pr.z);
+    obj.rotation.y = THREE.MathUtils.degToRad(pr.rot);
+  });
+
+  ambient.intensity = state.fill * 2;
+
+  // Camera gizmo
+  camGizmo.position.set(cam.x, 0, cam.z);
+  camGizmo.children[0].position.y = cam.y;
+  camGizmo.children[2].scale.y = cam.y;
+  camGizmo.updateMatrixWorld(true);
+
+  shotCamera.position.set(cam.x, cam.y, cam.z);
+  const lookDir = directionFromAngles(cam.pan, cam.tilt).add(shotCamera.position);
+  camGizmo.children[0].lookAt(lookDir);
+  shotCamera.lookAt(lookDir);
+  shotCamera.fov = 2 * THREE.MathUtils.radToDeg(Math.atan((SENSOR_HEIGHT / 2) / cam.focal));
+  shotCamera.updateProjectionMatrix();
+
+  // Lights
+  lightGizmos.forEach((lg, i) => {
+    const L = state.lights[i];
+    lg.group.visible = !!L;
+    lg.spot.visible = !!(L && L.on);
+    if (!L) return;
+    const col = lightColor(L.kelvin);
+    lg.spot.position.set(L.x, L.y, L.z);
+    const target = directionFromAngles(L.pan, L.tilt).add(lg.spot.position);
+    lg.spot.target.position.copy(target);
+    lg.spot.target.updateMatrixWorld();
+    lg.spot.color.copy(col);
+    lg.spot.intensity = L.power * 0.55;
+    lg.spot.angle = THREE.MathUtils.degToRad(L.beam / 2);
+    lg.spot.shadow.radius = L.soft * 1.5;
+    lg.spot.penumbra = 0.2 + (L.soft / 12) * 0.8;
+    lg.group.position.set(L.x, 0, L.z);
+    lg.head.position.y = L.y;
+    lg.pole.scale.y = L.y;
+    lg.group.updateMatrixWorld(true);
+    lg.head.lookAt(target);
+    lg.face.color.copy(L.on ? col : new THREE.Color(0x222222));
+    lg.shell.color.set(i === selectedLight ? 0xffa040 : 0x777777);
+  });
+
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch { /* ignore */ }
+  requestRender();
+}
+
+orbit.addEventListener('change', requestRender);
+
+function onResize() {
+  const w = viewEl.clientWidth, h = viewEl.clientHeight;
+  renderer.setSize(w, h);
+  orbitCamera.aspect = w / h;
+  orbitCamera.updateProjectionMatrix();
+  const pw = Math.min(480, Math.max(240, w * 0.4));
+  previewRenderer.setSize(pw, pw * 9 / 16);
+  shotCamera.aspect = 16 / 9;
+  shotCamera.updateProjectionMatrix();
+  requestRender();
+}
+addEventListener('resize', onResize);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pointer interaction: drag objects, click joints
+// ─────────────────────────────────────────────────────────────────────────────
+const raycaster = new THREE.Raycaster();
+raycaster.layers.set(1);
+const pointerNDC = new THREE.Vector2();
+const dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+let dragTarget = null;
+
+function setPointer(e) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointerNDC.set(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1
+  );
+  raycaster.setFromCamera(pointerNDC, orbitCamera);
+}
+
+viewEl.addEventListener('pointerdown', e => {
+  if (e.target !== renderer.domElement || e.button !== 0) return;
+  setPointer(e);
+
+  // Joint dot?
+  if (state.joints) {
+    const hit = raycaster.intersectObjects(jointMarkers, false)[0];
+    if (hit) {
+      selectedJoint = hit.object.userData.joint;
+      refreshUI();
+      updateScene();
+      orbit.enabled = false;
+      viewEl.setPointerCapture(e.pointerId);
+      return;
+    }
+  }
+
+  const pickables = [camGizmo, subjectRing, ...propObjects,
+    ...lightGizmos.map(l => l.group).filter(g => g.visible)];
+  const hit = raycaster.intersectObjects(pickables, true)[0];
+  if (!hit) return;
+
+  let obj = hit.object;
+  while (obj.userData.pick === undefined) obj = obj.parent;
+  const pick = obj.userData.pick;
+  let target;
+  if (pick === 'camera') target = state.camera;
+  else if (pick === 'person') target = state.person;
+  else if (typeof pick === 'number') { target = state.lights[pick]; selectedLight = pick; }
+  else if (typeof pick === 'string' && pick.startsWith('prop')) {
+    selectedProp = Number(pick.slice(4));
+    target = state.props[selectedProp];
+  }
+  if (!target) return;
+
+  dragPlane.constant = -hit.point.y;
+  dragTarget = { target, dx: target.x - hit.point.x, dz: target.z - hit.point.z };
+  orbit.enabled = false;
+  viewEl.setPointerCapture(e.pointerId);
+  refreshUI();
+  updateScene();
+}, true);
+
+viewEl.addEventListener('pointermove', e => {
+  if (!dragTarget) return;
+  setPointer(e);
+  const pt = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(dragPlane, pt)) {
+    dragTarget.target.x = pt.x + dragTarget.dx;
+    dragTarget.target.z = pt.z + dragTarget.dz;
+    updateScene();
+  }
+});
+
+for (const ev of ['pointerup', 'pointercancel']) {
+  viewEl.addEventListener(ev, () => { dragTarget = null; orbit.enabled = true; });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// UI
+// ─────────────────────────────────────────────────────────────────────────────
+const $ = id => document.getElementById(id);
+
+function slider(parent, label, obj, key, min, max, step, unit = '') {
+  const wrap = document.createElement('label');
+  const name = document.createTextNode(label);
+  const val = document.createElement('b');
+  const input = document.createElement('input');
+  Object.assign(input, { type: 'range', min, max, step, value: obj[key] });
+  const fmt = () => { val.textContent = `${Number(obj[key]).toFixed(2)}${unit}`; };
+  input.oninput = () => {
+    obj[key] = Number(input.value);
+    fmt();
+    if (parent.id === 'sceneUI') buildRoom();
+    updateScene();
+  };
+  fmt();
+  wrap.append(name, val, input);
+  parent.appendChild(wrap);
+}
+
+function button(label, onClick, isOn = false) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.onclick = onClick;
+  if (isOn) b.className = 'on';
+  return b;
+}
+
+function selectBox(options, current, onChange) {
+  const s = document.createElement('select');
+  s.append(...Object.entries(options).map(([k, v]) => new Option(v, k)));
+  s.value = current;
+  s.onchange = () => onChange(s.value);
+  return s;
+}
+
+function pointAtSubject(obj, targetY) {
+  return button('Point at subject once', () => {
+    Object.assign(obj, aimAt(obj, state.person.x, targetY + state.person.lift, state.person.z));
+    refreshUI();
+    updateScene();
+  });
+}
+
+function refreshUI() {
+  // Light list
+  const list = $('list');
+  list.replaceChildren(...state.lights.map((L, i) => {
+    const b = button(L.name || `Light ${i + 1}`, () => { selectedLight = i; refreshUI(); updateScene(); }, i === selectedLight);
+    return b;
+  }));
+  $('add').disabled = state.lights.length >= MAX_LIGHTS;
+  $('del').disabled = !state.lights.length;
+
+  // Light editor
+  const lightUI = $('lightUI');
+  lightUI.replaceChildren();
+  const L = state.lights[selectedLight];
+  if (L) {
+    const nameInput = Object.assign(document.createElement('input'), {
+      type: 'text', value: L.name, placeholder: 'Name your real light',
+    });
+    nameInput.oninput = () => {
+      L.name = nameInput.value.slice(0, 40);
+      list.children[selectedLight].textContent = L.name;
+      updateScene();
+    };
+    const onLabel = document.createElement('label');
+    const onCheck = Object.assign(document.createElement('input'), { type: 'checkbox', checked: L.on });
+    onCheck.onchange = () => { L.on = onCheck.checked; updateScene(); };
+    onLabel.append(onCheck, ' Switched on');
+    lightUI.append(nameInput, onLabel);
+    slider(lightUI, 'Power', L, 'power', 0, 100, 1, '%');
+    slider(lightUI, 'Colour', L, 'kelvin', 2500, 8000, 100, ' K');
+    slider(lightUI, 'Height', L, 'y', 0.2, 4.8, 0.05, ' m');
+    slider(lightUI, 'Pan (turn)', L, 'pan', -180, 180, 1, '°');
+    slider(lightUI, 'Tilt', L, 'tilt', -85, 85, 1, '°');
+    lightUI.append(pointAtSubject(L, 1.4));
+    slider(lightUI, 'Beam angle', L, 'beam', 10, 120, 5, '°');
+    slider(lightUI, 'Softness', L, 'soft', 0, 12, 0.5);
+  }
+
+  // Camera
+  const camUI = $('camUI');
+  camUI.replaceChildren();
+  slider(camUI, 'Lens (full frame)', state.camera, 'focal', 14, 135, 1, ' mm');
+  slider(camUI, 'Height', state.camera, 'y', 0.2, 3, 0.05, ' m');
+  slider(camUI, 'Pan (turn)', state.camera, 'pan', -180, 180, 1, '°');
+  slider(camUI, 'Tilt', state.camera, 'tilt', -85, 85, 1, '°');
+  camUI.append(pointAtSubject(state.camera, 1.5));
+  slider(camUI, 'White balance', state, 'wb', 2500, 8000, 100, ' K');
+
+  // Model pose
+  buildModelUI();
+
+  // Scene
+  const sceneUI = $('sceneUI');
+  sceneUI.replaceChildren();
+  slider(sceneUI, 'Room width', state.room, 'w', 2, 12, 0.5, ' m');
+  slider(sceneUI, 'Room depth', state.room, 'd', 2, 12, 0.5, ' m');
+  slider(sceneUI, 'Ceiling height', state.room, 'h', 2, 5, 0.1, ' m');
+  slider(sceneUI, 'Ambient fill', state, 'fill', 0, 1, 0.01);
+
+  buildPropUI();
+}
+
+function buildModelUI() {
+  const modelUI = $('modelUI');
+  modelUI.replaceChildren();
+
+  const presetRow = document.createElement('div');
+  presetRow.className = 'preset-row';
+  presetRow.append(...Object.keys(POSES).map(name => button(name, () => setPose(name))));
+  modelUI.append(presetRow);
+
+  const jointsLabel = document.createElement('label');
+  const jointsCheck = Object.assign(document.createElement('input'), { type: 'checkbox', checked: state.joints });
+  jointsCheck.onchange = () => { state.joints = jointsCheck.checked; updateScene(); };
+  jointsLabel.append(jointsCheck, ' Show joints (click a dot to select)');
+  modelUI.append(jointsLabel);
+
+  modelUI.append(selectBox(JOINTS, selectedJoint, v => { selectedJoint = v; refreshUI(); updateScene(); }));
+
+  const current = state.pose[selectedJoint] || [0, 0, 0];
+  const isSpine = SPINE_LIKE.includes(selectedJoint);
+  const isBend = selectedJoint.startsWith('forearm') || selectedJoint.startsWith('shin');
+  const labels = [
+    isBend ? 'Bend' : isSpine ? 'Bend forward' : 'Swing forward',
+    isSpine ? 'Lean sideways' : 'Move out sideways',
+    'Twist',
+  ];
+  const ranges = [
+    isBend ? [-10, 150] : [-120, 170],
+    [-90, 170],
+    [-90, 90],
+  ];
+  const vals = [...current];
+  labels.forEach((label, i) => {
+    slider(modelUI, label, { get v() { return vals[i]; }, set v(x) { vals[i] = x; state.pose[selectedJoint] = [...vals]; } }, 'v',
+      ranges[i][0], ranges[i][1], 1, '°');
+  });
+
+  modelUI.append(button('Reset joint', () => { delete state.pose[selectedJoint]; refreshUI(); updateScene(); }));
+  slider(modelUI, 'Turn body', state.person, 'turn', -180, 180, 1, '°');
+  slider(modelUI, 'Raise / lower', state.person, 'lift', -1, 1, 0.01, ' m');
+}
+
+let currentPropType = 'chair';
+
+function buildPropUI() {
+  const propUI = $('propUI');
+  propUI.replaceChildren();
+
+  const addBtn = button('+ Add', () => {
+    const spots = [[1.3, -0.6], [-1.3, -0.6], [0, -1.7], [1.8, -1.8], [-1.8, -1.8], [1.9, 0.4], [-1.9, 0.4], [0.9, -1.2], [-0.9, -1.2]];
+    const occupied = [state.person, ...state.props];
+    const [x, z] = spots.find(([sx, sz]) => occupied.every(o => Math.hypot(o.x - sx, o.z - sz) > 0.7)) || spots[0];
+    state.props.push({ type: currentPropType, x, z, rot: 0 });
+    selectedProp = state.props.length - 1;
+    buildProps();
+    refreshUI();
+    updateScene();
+  });
+  addBtn.disabled = state.props.length >= MAX_PROPS;
+
+  propUI.append(selectBox(PROP_TYPES, currentPropType, v => { currentPropType = v; }), addBtn);
+
+  const list = document.createElement('div');
+  list.append(...state.props.map((p, i) =>
+    button(PROP_TYPES[p.type], () => { selectedProp = i; refreshUI(); updateScene(); }, i === selectedProp)));
+  propUI.append(list);
+
+  if (state.props[selectedProp]) {
+    slider(propUI, 'Rotate', state.props[selectedProp], 'rot', -180, 180, 5, '°');
+    propUI.append(button('Remove item', () => {
+      state.props.splice(selectedProp, 1);
+      selectedProp = -1;
+      buildProps();
+      refreshUI();
+      updateScene();
+    }));
+  }
+}
+
+// Light presets — classic portrait patterns
+const LIGHT_PRESETS = [
+  {
+    label: 'Rembrandt',
+    apply() {
+      state.lights = [
+        aimAt({ name: 'Key', x: -1.6, z: 1.4, y: 2.1, power: 70, kelvin: 3400, beam: 50, soft: 3, on: true }, 0, 1.6, 0),
+        aimAt({ name: 'Fill', x: 1.8, z: 1.6, y: 1.5, power: 8, kelvin: 5600, beam: 80, soft: 12, on: true }, 0, 1.4, 0),
+        aimAt({ name: 'Back', x: 1.2, z: -1.8, y: 2.4, power: 40, kelvin: 4300, beam: 45, soft: 2, on: true }, 0, 1.6, 0),
+      ];
+      state.fill = 0.08;
+      selectedLight = 0;
+    },
+  },
+  {
+    label: 'Loop',
+    apply() {
+      state.lights = [
+        aimAt({ name: 'Key', x: -1.2, z: 1.8, y: 2.0, power: 60, kelvin: 5600, beam: 60, soft: 4, on: true }, 0, 1.6, 0),
+        aimAt({ name: 'Fill', x: 1.6, z: 1.4, y: 1.6, power: 15, kelvin: 5600, beam: 75, soft: 10, on: true }, 0, 1.4, 0),
+      ];
+      state.fill = 0.15;
+      selectedLight = 0;
+    },
+  },
+  {
+    label: 'Butterfly',
+    apply() {
+      state.lights = [
+        aimAt({ name: 'Key', x: 0, z: 1.8, y: 2.4, power: 65, kelvin: 5600, beam: 55, soft: 5, on: true }, 0, 1.6, 0),
+        aimAt({ name: 'Fill', x: 0, z: 1.5, y: 1.0, power: 12, kelvin: 5600, beam: 80, soft: 12, on: true }, 0, 1.2, 0),
+      ];
+      state.fill = 0.12;
+      selectedLight = 0;
+    },
+  },
+  {
+    label: 'Split',
+    apply() {
+      state.lights = [
+        aimAt({ name: 'Key', x: -2.0, z: 0.5, y: 1.8, power: 70, kelvin: 4300, beam: 50, soft: 2, on: true }, 0, 1.6, 0),
+      ];
+      state.fill = 0.04;
+      selectedLight = 0;
+    },
+  },
+];
+
+function buildLightPresets() {
+  const row = $('lightPresets');
+  row.replaceChildren(...LIGHT_PRESETS.map(p => button(p.label, () => {
+    p.apply();
+    buildProps();
+    refreshUI();
+    updateScene();
+  })));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// File actions
+// ─────────────────────────────────────────────────────────────────────────────
+function download(name, url) {
+  Object.assign(document.createElement('a'), { download: name, href: url }).click();
+}
+
+$('add').onclick = () => {
+  state.lights.push(aimAt({
+    name: `Light ${state.lights.length + 1}`, x: -1, z: 0.5, y: 2,
+    power: 40, kelvin: 5600, beam: 60, soft: 4, on: true,
+  }, 0, 1.4, 0));
+  selectedLight = state.lights.length - 1;
+  refreshUI();
+  updateScene();
+};
+
+$('del').onclick = () => {
+  state.lights.splice(selectedLight, 1);
+  selectedLight = 0;
+  refreshUI();
+  updateScene();
+};
+
+$('reset').onclick = () => {
+  if (confirm('Reset to the starting setup?')) {
+    state = defaultState();
+    selectedLight = 0;
+    selectedProp = -1;
+    buildRoom();
+    buildProps();
+    refreshUI();
+    updateScene();
+  }
+};
+
+$('save').onclick = () => {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
+  download('light-setup.json', url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+$('open').onclick = () => $('file').click();
+
+$('file').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  try {
+    state = sanitize(JSON.parse(await f.text()));
+    selectedLight = 0;
+    selectedProp = -1;
+    buildRoom();
+    buildProps();
+    refreshUI();
+    updateScene();
+  } catch {
+    alert('That file is not a saved setup.');
+  }
+};
+
+$('plan').onclick = () => {
+  const { w, d } = state.room;
+  const scale = Math.min(1040 / w, 900 / d);
+  const roomPx = d * scale;
+  const height = 160 + roomPx + 60 + 34 * (state.lights.length + 1);
+  const canvas = Object.assign(document.createElement('canvas'), { width: 1200, height });
+  const c = canvas.getContext('2d');
+  c.fillStyle = '#fff';
+  c.fillRect(0, 0, 1200, height);
+  c.strokeStyle = '#000';
+  c.fillStyle = '#000';
+  c.lineWidth = 4;
+  c.font = '22px sans-serif';
+
+  const px = x => 1200 / 2 + x * scale;
+  const pz = z => 80 + roomPx / 2 + z * scale;
+
+  c.beginPath();
+  c.moveTo(px(-w / 2), pz(d / 2));
+  c.lineTo(px(-w / 2), pz(-d / 2));
+  c.lineTo(px(w / 2), pz(-d / 2));
+  c.lineTo(px(w / 2), pz(d / 2));
+  c.stroke();
+  c.fillText(`${w} m × ${d} m`, 80, 40);
+
+  const drawDir = (o, label, color) => {
+    c.strokeStyle = color;
+    c.lineWidth = 2;
+    c.setLineDash([8, 6]);
+    const dir = directionFromAngles(o.pan, 0);
+    c.beginPath();
+    c.moveTo(px(o.x), pz(o.z));
+    c.lineTo(px(o.x + dir.x * 0.7), pz(o.z + dir.z * 0.7));
+    c.stroke();
+    c.setLineDash([]);
+    c.fillStyle = color;
+    c.beginPath();
+    c.arc(px(o.x), pz(o.z), 14, 0, 7);
+    c.fill();
+    c.fillStyle = '#000';
+    c.textAlign = 'center';
+    c.fillText(label, px(o.x), pz(o.z) - 22);
+  };
+
+  for (const p of state.props) {
+    const [fw, fd] = PROP_FOOTPRINT[p.type];
+    c.save();
+    c.translate(px(p.x), pz(p.z));
+    c.rotate(-p.rot * Math.PI / 180);
+    c.strokeStyle = '#555';
+    c.lineWidth = 2;
+    c.strokeRect(-fw * scale / 2, -fd * scale / 2, fw * scale, fd * scale);
+    c.restore();
+    c.textAlign = 'center';
+    c.fillStyle = '#555';
+    c.fillText(PROP_TYPES[p.type], px(p.x), pz(p.z) + 7);
+  }
+
+  drawDir(state.camera, `Camera ${state.camera.focal} mm`, '#3b6fd8');
+  state.lights.forEach((L, i) => drawDir(L, `${i + 1}. ${L.name}`, L.on ? '#d98e00' : '#999'));
+
+  const subj = state.person;
+  c.textAlign = 'center';
+  c.fillStyle = '#000';
+  c.beginPath();
+  c.arc(px(subj.x), pz(subj.z), 18, 0, 7);
+  c.fill();
+  c.fillText('Subject', px(subj.x), pz(subj.z) + 44);
+  c.textAlign = 'left';
+
+  let y = 80 + roomPx + 50;
+  const dist = o => Math.hypot(o.x - subj.x, o.z - subj.z).toFixed(1);
+  c.fillText(`Camera: ${state.camera.focal} mm, height ${state.camera.y.toFixed(2)} m, ${dist(state.camera)} m from subject, WB ${state.wb} K`, 80, y);
+  state.lights.forEach((L, i) => {
+    y += 34;
+    c.fillText(`${i + 1}. ${L.name}: ${L.power}%, ${L.kelvin} K, height ${L.y.toFixed(2)} m, ${dist(L)} m, beam ${L.beam}°, pan ${L.pan}°, tilt ${L.tilt}°${L.on ? '' : ' (off)'}`, 80, y);
+  });
+
+  download('light-plan.png', canvas.toDataURL('image/png'));
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Init
+// ─────────────────────────────────────────────────────────────────────────────
+buildRoom();
+buildProps();
+buildLightPresets();
+refreshUI();
+onResize();
+updateScene();
+</script>
+</body>
+</html>
