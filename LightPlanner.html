@@ -31,7 +31,7 @@ button:disabled{opacity:.4;cursor:default}
 </head>
 <body>
 <div id="view">
-  <div id="hint">Drag objects to move them (camera moves freely in 3D). Drag the ring around a selected object to rotate it. Use the map at bottom-left to position things precisely. Drag empty space to orbit.</div>
+  <div id="hint">Drag objects to move them (camera moves freely in 3D). Drag the ring around a selected object to rotate it. Use the map at bottom-left to position things precisely. Drag empty space to orbit. Shortcuts: arrows nudge selection · R rotate · Del remove · Ctrl+Z undo.</div>
   <div id="pv"><span>Camera view</span></div>
   <div id="maplabel">Map — drag items to position</div>
   <canvas id="minimap" width="240" height="240"></canvas>
@@ -59,6 +59,7 @@ button:disabled{opacity:.4;cursor:default}
   <h3>File</h3>
   <button id="save">Save setup</button>
   <button id="open">Open</button>
+  <button id="share">Share setup</button>
   <button id="plan">Export top-down plan</button>
   <button id="reset">Reset</button>
   <input id="file" type="file" accept=".json" hidden>
@@ -82,7 +83,7 @@ import { createHuman } from './human.js';
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-const MAX_LIGHTS = 3;
+const MAX_LIGHTS = 6;
 const MAX_PROPS = 15;
 const STORAGE_KEY = 'lightplanner-rembrandt-v1';
 const SUBJECT_HEIGHT = 1.75;   // metres
@@ -119,6 +120,7 @@ function defaultState() {
     room: { w: 5, d: 5, h: 3 },
     fill: 0.08,
     wb: 5600,
+    exposure: 1,
     person: { x: 0, z: 0, turn: 0, lift: 0 },
     pose: {},
     joints: true,
@@ -145,6 +147,7 @@ function sanitize(raw) {
   d.room = { w: num(r.w, 5, 2, 12), d: num(r.d, 5, 2, 12), h: num(r.h, 3, 2, 5) };
   d.fill = num(raw.fill, d.fill, 0, 1);
   d.wb = num(raw.wb, d.wb, 2500, 8000);
+  d.exposure = num(raw.exposure, 1, 0.1, 5);
   d.joints = raw.joints !== false;
   // The GLB suit model is the default. A saved 'procedural' choice is only
   // honored if the user explicitly picked it (modelExplicit flag), so existing
@@ -189,12 +192,91 @@ function sanitize(raw) {
 }
 
 let state;
-try { state = sanitize(JSON.parse(localStorage.getItem(STORAGE_KEY))); }
-catch { state = defaultState(); }
+try {
+  const shared = new URLSearchParams(location.hash.slice(1)).get('setup');
+  state = shared ? sanitize(decodeState(shared)) : sanitize(JSON.parse(localStorage.getItem(STORAGE_KEY)));
+} catch { state = defaultState(); }
 
 let selectedLight = 0;
 let selectedJoint = 'upperarm_L';
 let selectedProp = -1;
+
+// ── Share via URL ──
+function encodeState(s) {
+  const bytes = new TextEncoder().encode(JSON.stringify(s));
+  let bin = '';
+  bytes.forEach(b => { bin += String.fromCharCode(b); });
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function decodeState(str) {
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64);
+  const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+// ── Undo / redo (commit-based history) ──
+const history = { past: [], future: [] };
+let lastCommitted = JSON.stringify(state);
+function commit() {
+  const now = JSON.stringify(state);
+  if (now === lastCommitted) return;
+  history.past.push(lastCommitted);
+  if (history.past.length > 100) history.past.shift();
+  history.future.length = 0;
+  lastCommitted = now;
+}
+function afterStateReplace() {
+  selectedLight = 0; selectedProp = -1; activeSel = null;
+  buildRoom(); buildProps(); refreshUI(); updateScene();
+  if (state.model === 'glb') loadGLB();
+}
+function undo() {
+  if (!history.past.length) return;
+  history.future.push(lastCommitted);
+  lastCommitted = history.past.pop();
+  state = JSON.parse(lastCommitted);
+  afterStateReplace();
+}
+function redo() {
+  if (!history.future.length) return;
+  history.past.push(lastCommitted);
+  lastCommitted = history.future.pop();
+  state = JSON.parse(lastCommitted);
+  afterStateReplace();
+}
+document.addEventListener('click', () => commit());
+document.addEventListener('change', () => commit());
+
+// ── Keyboard shortcuts ──
+addEventListener('keydown', e => {
+  const tag = (e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redo(); else undo();
+    return;
+  }
+  if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+  if (!activeSel) return;
+  const o = selPos(activeSel);
+  if (!o) return;
+  const step = e.shiftKey ? 0.01 : 0.05;
+  let handled = true;
+  if (e.key === 'ArrowLeft') o.x -= step;
+  else if (e.key === 'ArrowRight') o.x += step;
+  else if (e.key === 'ArrowUp') o.z -= step;
+  else if (e.key === 'ArrowDown') o.z += step;
+  else if (e.key.toLowerCase() === 'r') setSelRot(activeSel, selRot(activeSel) + (e.shiftKey ? -15 : 15));
+  else if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (activeSel.kind === 'prop') { state.props.splice(activeSel.index, 1); selectedProp = -1; buildProps(); }
+    else if (activeSel.kind === 'light') { state.lights.splice(activeSel.index, 1); selectedLight = 0; }
+    else handled = false;
+    if (handled) activeSel = null;
+  } else handled = false;
+  if (handled) { e.preventDefault(); refreshUI(); updateScene(); commit(); }
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Colour temperature → RGB
@@ -785,7 +867,7 @@ mapCanvas.addEventListener('pointermove', e => {
 
 for (const ev of ['pointerup', 'pointercancel']) {
   mapCanvas.addEventListener(ev, () => {
-    if (mapDrag) { mapDrag = null; refreshUI(); }
+    if (mapDrag) { mapDrag = null; refreshUI(); commit(); }
   });
 }
 
@@ -859,6 +941,8 @@ function updateScene() {
   });
 
   ambient.intensity = state.fill * 2;
+  renderer.toneMappingExposure = state.exposure;
+  previewRenderer.toneMappingExposure = state.exposure;
 
   // Camera gizmo
   camGizmo.position.set(cam.x, 0, cam.z);
@@ -1048,6 +1132,7 @@ for (const ev of ['pointerup', 'pointercancel']) {
     if (rotateDrag) { rotateDrag = null; refreshUI(); }
     dragTarget = null;
     orbit.enabled = true;
+    commit();
   });
 }
 
@@ -1145,6 +1230,7 @@ function refreshUI() {
   slider(camUI, 'Tilt', state.camera, 'tilt', -85, 85, 1, '°');
   camUI.append(pointAtSubject(state.camera, 1.5));
   slider(camUI, 'White balance', state, 'wb', 2500, 8000, 100, ' K');
+  slider(camUI, 'Exposure', state, 'exposure', 0.1, 5, 0.05);
 
   // Model pose
   buildModelUI();
@@ -1365,6 +1451,22 @@ $('save').onclick = () => {
 
 $('open').onclick = () => $('file').click();
 
+$('share').onclick = async () => {
+  if (location.protocol === 'file:') {
+    alert('Sharing works from the online version or a served folder, not from a local file.');
+    return;
+  }
+  const url = location.origin + location.pathname + '#setup=' + encodeState(state);
+  try {
+    await navigator.clipboard.writeText(url);
+    const b = $('share');
+    b.textContent = 'Link copied!';
+    setTimeout(() => { b.textContent = 'Share setup'; }, 1500);
+  } catch {
+    prompt('Copy this link to share the setup:', url);
+  }
+};
+
 $('file').onchange = async e => {
   const f = e.target.files[0];
   e.target.value = '';
@@ -1377,6 +1479,7 @@ $('file').onchange = async e => {
     buildProps();
     refreshUI();
     updateScene();
+    commit();
   } catch {
     alert('That file is not a saved setup.');
   }
