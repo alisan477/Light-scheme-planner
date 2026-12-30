@@ -10,6 +10,8 @@ body{margin:0;display:flex;height:100vh;font:13px -apple-system,system-ui,sans-s
 #view{flex:1;position:relative;min-width:0}
 #view>canvas{display:block}
 #pv{position:absolute;right:12px;bottom:12px;border:1px solid #777;background:#000}
+#minimap{position:absolute;left:12px;bottom:12px;border:1px solid #555;background:rgba(18,18,20,.88);cursor:crosshair;border-radius:6px}
+#maplabel{position:absolute;left:12px;bottom:258px;color:#888;font-size:11px;pointer-events:none}
 #pv canvas{display:block}
 #pv span{position:absolute;left:6px;top:4px;font-size:11px;text-shadow:0 0 3px #000}
 #hint{position:absolute;left:12px;top:10px;color:#999;pointer-events:none;max-width:340px;line-height:1.5}
@@ -29,8 +31,10 @@ button:disabled{opacity:.4;cursor:default}
 </head>
 <body>
 <div id="view">
-  <div id="hint">Drag lights, camera, furniture and the green ring. Click a joint dot to pose. Drag empty space to orbit.</div>
+  <div id="hint">Drag objects to move them (camera moves freely in 3D). Drag the ring around a selected object to rotate it. Use the map at bottom-left to position things precisely. Drag empty space to orbit.</div>
   <div id="pv"><span>Camera view</span></div>
+  <div id="maplabel">Map — drag items to position</div>
+  <canvas id="minimap" width="240" height="240"></canvas>
 </div>
 <aside>
   <h3>Lights</h3>
@@ -573,6 +577,219 @@ const lightGizmos = Array.from({ length: MAX_LIGHTS }, (_, i) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Selection, rotation ring & minimap
+// ─────────────────────────────────────────────────────────────────────────────
+// activeSel: { kind: 'prop'|'person'|'camera'|'light', index? } — the object whose
+// rotation ring is shown and which the minimap highlights.
+let activeSel = null;
+
+function setActive(sel) { activeSel = sel; }
+
+function selPos(sel) {
+  if (!sel) return null;
+  if (sel.kind === 'prop') return state.props[sel.index];
+  if (sel.kind === 'person') return state.person;
+  if (sel.kind === 'camera') return state.camera;
+  if (sel.kind === 'light') return state.lights[sel.index];
+  return null;
+}
+
+function selRot(sel) {
+  const o = selPos(sel);
+  if (!o) return 0;
+  if (sel.kind === 'prop') return o.rot || 0;
+  if (sel.kind === 'person') return o.turn || 0;
+  return o.pan || 0; // camera and lights use pan (yaw)
+}
+
+function setSelRot(sel, deg) {
+  const o = selPos(sel);
+  if (!o) return;
+  const norm = ((deg + 180) % 360 + 360) % 360 - 180;
+  if (sel.kind === 'prop') o.rot = norm;
+  else if (sel.kind === 'person') o.turn = norm;
+  else o.pan = norm;
+}
+
+const SEL_RADIUS = { prop: 0.38, person: 0.42, camera: 0.28, light: 0.28 };
+
+// Rotation ring with an arrow head, shown around the selected object
+const rotRing = new THREE.Group();
+const ringMat = new THREE.MeshBasicMaterial({ color: 0xffa040, depthTest: false });
+const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.025, 8, 64), ringMat);
+ringMesh.rotation.x = -Math.PI / 2;
+rotRing.add(ringMesh);
+const ringArrowPivot = new THREE.Group();
+const ringArrow = new THREE.Mesh(new THREE.ConeGeometry(0.045, 0.13, 12), ringMat);
+ringArrow.rotation.x = Math.PI / 2; // point along local +Z
+ringArrowPivot.add(ringArrow);
+rotRing.add(ringArrowPivot);
+rotRing.traverse(o => { o.layers.set(1); o.renderOrder = 20; });
+rotRing.visible = false;
+scene.add(rotRing);
+
+let ringRadius = 0.35;
+function updateRotRing() {
+  const pos = selPos(activeSel);
+  if (!pos) { rotRing.visible = false; return; }
+  const r = SEL_RADIUS[activeSel.kind] || 0.35;
+  rotRing.visible = true;
+  rotRing.position.set(pos.x, 0.02, pos.z);
+  if (Math.abs(r - ringRadius) > 1e-6) {
+    ringRadius = r;
+    ringMesh.geometry.dispose();
+    ringMesh.geometry = new THREE.TorusGeometry(r, 0.025, 8, 64);
+  }
+  const a = THREE.MathUtils.degToRad(selRot(activeSel));
+  ringArrowPivot.position.set(Math.sin(a) * r, 0, Math.cos(a) * r);
+  ringArrowPivot.rotation.y = a + Math.PI / 2;
+  ringArrowPivot.scale.setScalar(r / 0.35);
+}
+
+// ── Minimap: top-down view of everything in the room; drag items to position ──
+const mapCanvas = document.getElementById('minimap');
+const mapCtx = mapCanvas.getContext('2d');
+const MAP_SIZE = 240, MAP_PAD = 26;
+
+function mapTransform() {
+  const { w, d } = state.room;
+  const s = Math.min((MAP_SIZE - 2 * MAP_PAD) / w, (MAP_SIZE - 2 * MAP_PAD) / d);
+  return {
+    s,
+    toMap: (x, z) => [MAP_SIZE / 2 + x * s, MAP_SIZE / 2 + z * s],
+    toWorld: (mx, my) => [(mx - MAP_SIZE / 2) / s, (my - MAP_SIZE / 2) / s],
+  };
+}
+
+function drawMinimap() {
+  const { w, d } = state.room;
+  const { s, toMap } = mapTransform();
+  const c = mapCtx;
+  c.clearRect(0, 0, MAP_SIZE, MAP_SIZE);
+  const [x0, y0] = toMap(-w / 2, -d / 2);
+  const [x1, y1] = toMap(w / 2, d / 2);
+  c.fillStyle = '#242426';
+  c.fillRect(x0, y0, x1 - x0, y1 - y0);
+  c.strokeStyle = '#666';
+  c.lineWidth = 1.5;
+  c.strokeRect(x0, y0, x1 - x0, y1 - y0);
+
+  for (const p of state.props) {
+    const [fw, fd] = PROP_FOOTPRINT[p.type] || [0.4, 0.4];
+    const [mx, my] = toMap(p.x, p.z);
+    c.save();
+    c.translate(mx, my);
+    c.rotate(-p.rot * Math.PI / 180);
+    c.fillStyle = '#4a4a52';
+    c.strokeStyle = '#8a8a92';
+    c.lineWidth = 1;
+    c.fillRect(-fw * s / 2, -fd * s / 2, fw * s, fd * s);
+    c.strokeRect(-fw * s / 2, -fd * s / 2, fw * s, fd * s);
+    c.restore();
+  }
+
+  {
+    const [mx, my] = toMap(state.person.x, state.person.z);
+    const a = state.person.turn * Math.PI / 180;
+    c.strokeStyle = '#3570b8';
+    c.lineWidth = 1.5;
+    c.beginPath(); c.moveTo(mx, my); c.lineTo(mx + Math.sin(a) * 14, my + Math.cos(a) * 14); c.stroke();
+    c.fillStyle = '#3570b8';
+    c.beginPath(); c.arc(mx, my, 6, 0, 7); c.fill();
+  }
+
+  {
+    const [mx, my] = toMap(state.camera.x, state.camera.z);
+    const a = state.camera.pan * Math.PI / 180;
+    c.strokeStyle = '#3b6fd8';
+    c.setLineDash([3, 3]);
+    c.beginPath(); c.moveTo(mx, my); c.lineTo(mx + Math.sin(a) * 18, my + Math.cos(a) * 18); c.stroke();
+    c.setLineDash([]);
+    c.fillStyle = '#3b6fd8';
+    c.beginPath(); c.arc(mx, my, 5, 0, 7); c.fill();
+  }
+
+  state.lights.forEach((L, i) => {
+    const [mx, my] = toMap(L.x, L.z);
+    const a = L.pan * Math.PI / 180;
+    c.strokeStyle = L.on ? '#d98e00' : '#777';
+    c.setLineDash([3, 3]);
+    c.beginPath(); c.moveTo(mx, my); c.lineTo(mx + Math.sin(a) * 16, my + Math.cos(a) * 16); c.stroke();
+    c.setLineDash([]);
+    c.fillStyle = L.on ? '#d98e00' : '#777';
+    c.beginPath(); c.arc(mx, my, 4.5, 0, 7); c.fill();
+    if (i === selectedLight) {
+      c.strokeStyle = '#ffa040';
+      c.beginPath(); c.arc(mx, my, 8, 0, 7); c.stroke();
+    }
+  });
+
+  const pos = selPos(activeSel);
+  if (pos) {
+    const [mx, my] = toMap(pos.x, pos.z);
+    c.strokeStyle = '#ffa040';
+    c.lineWidth = 1.5;
+    c.beginPath(); c.arc(mx, my, 10, 0, 7); c.stroke();
+  }
+}
+
+let mapDrag = null;
+function mapPointer(e) {
+  const rect = mapCanvas.getBoundingClientRect();
+  return [
+    (e.clientX - rect.left) * (MAP_SIZE / rect.width),
+    (e.clientY - rect.top) * (MAP_SIZE / rect.height),
+  ];
+}
+
+mapCanvas.addEventListener('pointerdown', e => {
+  const [mx, my] = mapPointer(e);
+  const { toMap, toWorld } = mapTransform();
+  const candidates = [
+    ...state.props.map((p, i) => ({ kind: 'prop', index: i, o: p })),
+    { kind: 'person', o: state.person },
+    { kind: 'camera', o: state.camera },
+    ...state.lights.map((L, i) => ({ kind: 'light', index: i, o: L })),
+  ];
+  let best = null, bestDist = 14;
+  for (const cnd of candidates) {
+    const [ix, iy] = toMap(cnd.o.x, cnd.o.z);
+    const dist = Math.hypot(ix - mx, iy - my);
+    if (dist < bestDist) { bestDist = dist; best = cnd; }
+  }
+  if (!best) return;
+  const sel = (best.kind === 'prop' || best.kind === 'light')
+    ? { kind: best.kind, index: best.index } : { kind: best.kind };
+  setActive(sel);
+  if (best.kind === 'light') selectedLight = best.index;
+  if (best.kind === 'prop') selectedProp = best.index;
+  const [wx, wz] = toWorld(mx, my);
+  mapDrag = { sel, dx: best.o.x - wx, dz: best.o.z - wz };
+  mapCanvas.setPointerCapture(e.pointerId);
+  refreshUI();
+  updateScene();
+  e.preventDefault();
+});
+
+mapCanvas.addEventListener('pointermove', e => {
+  if (!mapDrag) return;
+  const [mx, my] = mapPointer(e);
+  const { toWorld } = mapTransform();
+  const [wx, wz] = toWorld(mx, my);
+  const o = selPos(mapDrag.sel);
+  if (!o) return;
+  o.x = wx + mapDrag.dx;
+  o.z = wz + mapDrag.dz;
+  updateScene();
+});
+
+for (const ev of ['pointerup', 'pointercancel']) {
+  mapCanvas.addEventListener(ev, () => {
+    if (mapDrag) { mapDrag = null; refreshUI(); }
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Scene update
 // ─────────────────────────────────────────────────────────────────────────────
 function clampToRoom(o, margin = 0.2) {
@@ -605,6 +822,7 @@ function requestRender() {
 function updateScene() {
   const { room, camera: cam } = state;
   clampToRoom(cam);
+  cam.y = Math.max(0.1, cam.y);
   state.lights.forEach(clampToRoom);
   clampToRoom(state.person, 0.1);
   state.props.forEach(p => clampToRoom(p, 0.1));
@@ -680,6 +898,9 @@ function updateScene() {
     lg.shell.color.set(i === selectedLight ? 0xffa040 : 0x777777);
   });
 
+  updateRotRing();
+  drawMinimap();
+
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch { /* ignore */ }
   requestRender();
 }
@@ -706,7 +927,9 @@ const raycaster = new THREE.Raycaster();
 raycaster.layers.set(1);
 const pointerNDC = new THREE.Vector2();
 const dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const rotatePlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.02);
 let dragTarget = null;
+let rotateDrag = null;
 
 function setPointer(e) {
   const rect = renderer.domElement.getBoundingClientRect();
@@ -734,6 +957,23 @@ viewEl.addEventListener('pointerdown', e => {
     }
   }
 
+  // Rotation ring around the selected object?
+  if (rotRing.visible) {
+    const ringHit = raycaster.intersectObject(rotRing, true)[0];
+    if (ringHit) {
+      const pos = selPos(activeSel);
+      rotateDrag = {
+        sel: activeSel,
+        cx: pos.x, cz: pos.z,
+        startAngle: Math.atan2(ringHit.point.x - pos.x, ringHit.point.z - pos.z),
+        startRot: selRot(activeSel),
+      };
+      orbit.enabled = false;
+      viewEl.setPointerCapture(e.pointerId);
+      return;
+    }
+  }
+
   const pickables = [camGizmo, subjectRing, ...propObjects,
     ...lightGizmos.map(l => l.group).filter(g => g.visible)];
   const hit = raycaster.intersectObjects(pickables, true)[0];
@@ -743,17 +983,32 @@ viewEl.addEventListener('pointerdown', e => {
   while (obj.userData.pick === undefined) obj = obj.parent;
   const pick = obj.userData.pick;
   let target;
-  if (pick === 'camera') target = state.camera;
-  else if (pick === 'person') target = state.person;
-  else if (typeof pick === 'number') { target = state.lights[pick]; selectedLight = pick; }
+  if (pick === 'camera') { target = state.camera; setActive({ kind: 'camera' }); }
+  else if (pick === 'person') { target = state.person; setActive({ kind: 'person' }); }
+  else if (typeof pick === 'number') {
+    target = state.lights[pick]; selectedLight = pick;
+    setActive({ kind: 'light', index: pick });
+  }
   else if (typeof pick === 'string' && pick.startsWith('prop')) {
     selectedProp = Number(pick.slice(4));
     target = state.props[selectedProp];
+    setActive({ kind: 'prop', index: selectedProp });
   }
   if (!target) return;
 
-  dragPlane.constant = -hit.point.y;
-  dragTarget = { target, dx: target.x - hit.point.x, dz: target.z - hit.point.z };
+  if (pick === 'camera') {
+    // Camera moves freely in 3D: drag on a plane parallel to the screen
+    const n = new THREE.Vector3();
+    orbitCamera.getWorldDirection(n);
+    dragPlane.setFromNormalAndCoplanarPoint(n, hit.point);
+    dragTarget = {
+      target, mode: 'free3d',
+      off: new THREE.Vector3(target.x - hit.point.x, target.y - hit.point.y, target.z - hit.point.z),
+    };
+  } else {
+    dragPlane.set(new THREE.Vector3(0, 1, 0), -hit.point.y);
+    dragTarget = { target, mode: 'plane', dx: target.x - hit.point.x, dz: target.z - hit.point.z };
+  }
   orbit.enabled = false;
   viewEl.setPointerCapture(e.pointerId);
   refreshUI();
@@ -761,18 +1016,39 @@ viewEl.addEventListener('pointerdown', e => {
 }, true);
 
 viewEl.addEventListener('pointermove', e => {
+  if (rotateDrag) {
+    setPointer(e);
+    const pt = new THREE.Vector3();
+    if (raycaster.ray.intersectPlane(rotatePlane, pt)) {
+      const ang = Math.atan2(pt.x - rotateDrag.cx, pt.z - rotateDrag.cz);
+      const delta = (ang - rotateDrag.startAngle) * 180 / Math.PI;
+      setSelRot(rotateDrag.sel, rotateDrag.startRot + delta);
+      updateScene();
+    }
+    return;
+  }
   if (!dragTarget) return;
   setPointer(e);
   const pt = new THREE.Vector3();
   if (raycaster.ray.intersectPlane(dragPlane, pt)) {
-    dragTarget.target.x = pt.x + dragTarget.dx;
-    dragTarget.target.z = pt.z + dragTarget.dz;
+    if (dragTarget.mode === 'free3d') {
+      dragTarget.target.x = pt.x + dragTarget.off.x;
+      dragTarget.target.y = pt.y + dragTarget.off.y;
+      dragTarget.target.z = pt.z + dragTarget.off.z;
+    } else {
+      dragTarget.target.x = pt.x + dragTarget.dx;
+      dragTarget.target.z = pt.z + dragTarget.dz;
+    }
     updateScene();
   }
 });
 
 for (const ev of ['pointerup', 'pointercancel']) {
-  viewEl.addEventListener(ev, () => { dragTarget = null; orbit.enabled = true; });
+  viewEl.addEventListener(ev, () => {
+    if (rotateDrag) { rotateDrag = null; refreshUI(); }
+    dragTarget = null;
+    orbit.enabled = true;
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
