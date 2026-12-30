@@ -7,11 +7,15 @@ on:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - runner: windows-latest
+            artifact: windows
+          - runner: xcode-27
+            artifact: macos
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -21,5 +25,5 @@ jobs:
       - run: npm run dist
       - uses: actions/upload-artifact@v4
         with:
-          name: installer-${{ matrix.os }}
+          name: installer-${{ matrix.artifact }}
           path: release/*
