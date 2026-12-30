@@ -73,6 +73,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { createHuman } from './human.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -284,212 +285,29 @@ function buildRoom() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Procedural human model
-// Built from primitives with anatomically-inspired proportions.
-// The face is sculpted (brow, nose, cheekbones, chin, jaw) so that a
-// 45° key light produces the Rembrandt triangle on the shadow-side cheek.
+// Procedural human model — organic shapes (lathed torso, capsules, spheres),
+// implemented in human.js so it can be tested outside the browser.
 // ─────────────────────────────────────────────────────────────────────────────
 const personGroup = new THREE.Group();
 scene.add(personGroup);
 
-const bones = {};       // name → { bone, rest, parentWorldQuat }
-let hipHeight = 0.9;    // world Y of the left thigh joint (for sitting)
+const human = createHuman(THREE);
+personGroup.add(human.group);
+const bones = human.bones;
+let hipHeight = human.hipHeight;
 const jointMarkers = [];
 
-const SKIN = 0xc8a08a;
-const skinMat = mat(SKIN, { roughness: 0.65 });
-const clothMat = mat(0x2a2a35, { roughness: 0.95 });
-const hairMat = mat(0x1a1a1a, { roughness: 0.9 });
-const eyeWhiteMat = mat(0xf0f0f0, { roughness: 0.3 });
-const irisMat = mat(0x3a2a1a, { roughness: 0.2 });
-const lipMat = mat(0x9a5a4a, { roughness: 0.6 });
-
-function makeBone(name, parent, x, y, z) {
-  const b = new THREE.Bone();
-  b.name = name;
-  b.position.set(x, y, z);
-  parent.add(b);
-  return b;
+// Joint marker dots (layer 1 = visible only in orbit view, not in camera preview)
+const dotGeo = new THREE.SphereGeometry(0.022, 12, 8);
+const dotMat = new THREE.MeshBasicMaterial({ color: 0x3570b8, depthTest: false, transparent: true, opacity: 0.85 });
+for (const name of Object.keys(bones)) {
+  const dot = new THREE.Mesh(dotGeo, dotMat);
+  dot.layers.set(1);
+  dot.renderOrder = 10;
+  dot.userData.joint = name;
+  scene.add(dot);
+  jointMarkers.push(dot);
 }
-
-function buildHuman() {
-  // Clear previous
-  personGroup.children.forEach(c => c.traverse(o => { o.geometry?.dispose(); }));
-  personGroup.clear();
-  for (const k of Object.keys(bones)) delete bones[k];
-  jointMarkers.length = 0;
-
-  const root = new THREE.Group();
-  personGroup.add(root);
-
-  // ── Skeleton hierarchy (Y-up, character faces +Z) ─────────────────────────
-  // Proportions for a ~1.75 m adult, head height ≈ 1/7.5 of total height.
-  const hips = makeBone('hips', root, 0, 0.95, 0);
-  const spine = makeBone('spine', hips, 0, 0.12, 0);
-  const chest = makeBone('chest', spine, 0, 0.18, 0);
-  const neck  = makeBone('neck',  chest, 0, 0.22, 0);
-  const head  = makeBone('head',  neck,  0, 0.10, 0);
-
-  const shoulderL = makeBone('upperarm_L', chest,  0.20, 0.16, 0);
-  const elbowL    = makeBone('forearm_L', shoulderL, 0, -0.28, 0);
-  const wristL    = makeBone('hand_L',    elbowL,    0, -0.25, 0);
-
-  const shoulderR = makeBone('upperarm_R', chest, -0.20, 0.16, 0);
-  const elbowR    = makeBone('forearm_R', shoulderR, 0, -0.28, 0);
-  const wristR    = makeBone('hand_R',    elbowR,    0, -0.25, 0);
-
-  const hipL = makeBone('thigh_L', hips,  0.10, -0.05, 0);
-  const kneeL = makeBone('shin_L', hipL,  0, -0.42, 0);
-  const ankleL = makeBone('foot_L', kneeL, 0, -0.42, 0);
-
-  const hipR = makeBone('thigh_R', hips, -0.10, -0.05, 0);
-  const kneeR = makeBone('shin_R', hipR,  0, -0.42, 0);
-  const ankleR = makeBone('foot_R', kneeR, 0, -0.42, 0);
-
-  // Rest pose: arms slightly down and out (A-pose), legs straight
-  shoulderL.rotation.z = -0.15;
-  shoulderR.rotation.z =  0.15;
-  hipL.rotation.z =  0.02;
-  hipR.rotation.z = -0.02;
-
-  root.updateMatrixWorld(true);
-
-  // Record rest data for the posing system
-  for (const name of Object.keys(JOINTS)) {
-    const b = root.getObjectByName(name);
-    if (!b) continue;
-    const parentQ = b.parent.getWorldQuaternion(new THREE.Quaternion());
-    bones[name] = { bone: b, rest: b.quaternion.clone(), parentWorldQuat: parentQ };
-  }
-
-  hipHeight = bones.thigh_L.bone.getWorldPosition(new THREE.Vector3()).y - personGroup.position.y;
-
-  // ── Body meshes (attached to bones so they follow posing) ─────────────────
-
-  // Pelvis / hips
-  addMesh(new THREE.BoxGeometry(0.30, 0.18, 0.20), clothMat, hips, 0, 0.02, 0);
-
-  // Torso: tapered box from waist to chest
-  const torsoGeo = new THREE.CylinderGeometry(0.17, 0.14, 0.42, 8);
-  const torso = addMesh(torsoGeo, clothMat, spine, 0, 0.18, 0);
-  torso.scale.z = 0.65; // flatten front-to-back
-
-  // Chest / shoulders
-  const chestMesh = addMesh(new THREE.BoxGeometry(0.40, 0.20, 0.22), clothMat, chest, 0, 0.08, 0);
-  // Shoulder caps
-  addMesh(new THREE.SphereGeometry(0.075, 12, 8), clothMat, chest,  0.20, 0.14, 0);
-  addMesh(new THREE.SphereGeometry(0.075, 12, 8), clothMat, chest, -0.20, 0.14, 0);
-
-  // Neck
-  addMesh(new THREE.CylinderGeometry(0.055, 0.065, 0.12, 8), skinMat, neck, 0, 0.04, 0);
-
-  // ── Head — sculpted for Rembrandt lighting ────────────────────────────────
-  buildHead(head);
-
-  // ── Arms ──────────────────────────────────────────────────────────────────
-  buildArm(shoulderL, elbowL, wristL, 1);
-  buildArm(shoulderR, elbowR, wristR, -1);
-
-  // ── Legs ──────────────────────────────────────────────────────────────────
-  buildLeg(hipL, kneeL, ankleL);
-  buildLeg(hipR, kneeR, ankleR);
-
-  root.traverse(o => {
-    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; o.frustumCulled = false; }
-  });
-
-  // Joint marker dots (layer 1 = visible only in orbit view, not in camera preview)
-  const dotGeo = new THREE.SphereGeometry(0.022, 12, 8);
-  const dotMat = new THREE.MeshBasicMaterial({ color: 0x3570b8, depthTest: false, transparent: true, opacity: 0.85 });
-  for (const name of Object.keys(bones)) {
-    const dot = new THREE.Mesh(dotGeo, dotMat);
-    dot.layers.set(1);
-    dot.renderOrder = 10;
-    dot.userData.joint = name;
-    scene.add(dot);
-    jointMarkers.push(dot);
-  }
-}
-
-function buildHead(headBone) {
-  // Skull — slightly ovoid, wider at cranium, tapering to jaw
-  const skull = addMesh(new THREE.SphereGeometry(0.105, 24, 18), skinMat, headBone, 0, 0.10, 0);
-  skull.scale.set(0.92, 1.05, 1.0);
-
-  // Jaw / chin — tapered box giving a defined chin
-  const jaw = addMesh(new THREE.BoxGeometry(0.13, 0.10, 0.12), skinMat, headBone, 0, 0.015, 0.02);
-  jaw.geometry.translate(0, 0, 0);
-  // Taper the jaw toward the chin
-  const pos = jaw.geometry.attributes.position;
-  for (let i = 0; i < pos.count; i++) {
-    const y = pos.getY(i);
-    if (y < 0) {
-      pos.setX(i, pos.getX(i) * 0.7);
-      pos.setZ(i, pos.getZ(i) * 0.85 + 0.01);
-    }
-  }
-  pos.needsUpdate = true;
-  jaw.geometry.computeVertexNormals();
-
-  // Brow ridge — prominent, casts shadow over the eyes (key for Rembrandt)
-  const brow = addMesh(new THREE.BoxGeometry(0.16, 0.025, 0.04), skinMat, headBone, 0, 0.115, 0.085);
-  brow.rotation.x = -0.15;
-
-  // Nose — bridge + tip, casts a shadow diagonally across the cheek
-  const noseBridge = addMesh(new THREE.BoxGeometry(0.025, 0.07, 0.03), skinMat, headBone, 0, 0.075, 0.10);
-  noseBridge.rotation.x = 0.25;
-  const noseTip = addMesh(new THREE.SphereGeometry(0.018, 8, 6), skinMat, headBone, 0, 0.045, 0.115);
-
-  // Cheekbones — prominent zygomatic arches catch the key light
-  const cheekL = addMesh(new THREE.SphereGeometry(0.035, 10, 8), skinMat, headBone,  0.065, 0.055, 0.065);
-  cheekL.scale.set(1, 0.7, 0.8);
-  const cheekR = addMesh(new THREE.SphereGeometry(0.035, 10, 8), skinMat, headBone, -0.065, 0.055, 0.065);
-  cheekR.scale.set(1, 0.7, 0.8);
-
-  // Eyes — set deep under the brow
-  for (const side of [-1, 1]) {
-    const socket = addMesh(new THREE.SphereGeometry(0.022, 10, 8), eyeWhiteMat, headBone, side * 0.038, 0.09, 0.088);
-    socket.scale.z = 0.5;
-    addMesh(new THREE.SphereGeometry(0.010, 8, 6), irisMat, headBone, side * 0.038, 0.09, 0.098);
-  }
-
-  // Lips
-  const lips = addMesh(new THREE.BoxGeometry(0.05, 0.015, 0.02), lipMat, headBone, 0, 0.005, 0.095);
-
-  // Ears
-  for (const side of [-1, 1]) {
-    const ear = addMesh(new THREE.SphereGeometry(0.025, 8, 6), skinMat, headBone, side * 0.10, 0.08, 0);
-    ear.scale.set(0.4, 1, 0.7);
-  }
-
-  // Hair — short, neutral
-  const hair = addMesh(new THREE.SphereGeometry(0.108, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.55), hairMat, headBone, 0, 0.11, -0.005);
-  hair.scale.set(0.95, 1.0, 1.02);
-}
-
-function buildArm(shoulder, elbow, wrist, side) {
-  // Upper arm
-  const upper = addMesh(new THREE.CylinderGeometry(0.045, 0.038, 0.28, 8), clothMat, shoulder, 0, -0.14, 0);
-  // Elbow
-  addMesh(new THREE.SphereGeometry(0.038, 8, 6), clothMat, elbow, 0, 0, 0);
-  // Forearm
-  addMesh(new THREE.CylinderGeometry(0.035, 0.028, 0.25, 8), skinMat, elbow, 0, -0.125, 0);
-  // Hand
-  const hand = addMesh(new THREE.BoxGeometry(0.05, 0.09, 0.025), skinMat, wrist, 0, -0.045, 0);
-}
-
-function buildLeg(hip, knee, ankle) {
-  // Thigh
-  addMesh(new THREE.CylinderGeometry(0.065, 0.05, 0.42, 8), clothMat, hip, 0, -0.21, 0);
-  // Knee
-  addMesh(new THREE.SphereGeometry(0.05, 8, 6), clothMat, knee, 0, 0, 0);
-  // Shin
-  addMesh(new THREE.CylinderGeometry(0.045, 0.035, 0.42, 8), clothMat, knee, 0, -0.21, 0);
-  // Foot
-  const foot = addMesh(new THREE.BoxGeometry(0.08, 0.05, 0.22), mat(0x1a1a1a), ankle, 0, -0.02, 0.06);
-}
-
-buildHuman();
 
 // Green ring on the floor marking the subject position
 const subjectRing = new THREE.Mesh(
