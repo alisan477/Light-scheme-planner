@@ -71,6 +71,8 @@ button:disabled{opacity:.4;cursor:default}
 <script type="module">
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -115,6 +117,7 @@ function defaultState() {
     person: { x: 0, z: 0, turn: 0, lift: 0 },
     pose: {},
     joints: true,
+    model: 'procedural',
     camera: cam,
     props: [],
     lights: [
@@ -137,6 +140,7 @@ function sanitize(raw) {
   d.fill = num(raw.fill, d.fill, 0, 1);
   d.wb = num(raw.wb, d.wb, 2500, 8000);
   d.joints = raw.joints !== false;
+  d.model = raw.model === 'glb' ? 'glb' : 'procedural';
   d.person = { x: num(p.x, 0, -6, 6), z: num(p.z, 0, -6, 6), turn: num(p.turn, 0, -180, 180), lift: num(p.lift, 0, -1, 1) };
   for (const j of Object.keys(JOINTS)) {
     const v = raw.pose?.[j];
@@ -237,6 +241,11 @@ orbit.maxPolarAngle = Math.PI / 2.05;
 const ambient = new THREE.AmbientLight(0xffffff, 0.2);
 ambient.layers.enable(1);
 scene.add(ambient);
+
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.3;
+pmremGenerator.dispose();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Materials & mesh helpers
@@ -491,6 +500,51 @@ subjectRing.rotation.x = -Math.PI / 2;
 subjectRing.layers.set(1);
 scene.add(subjectRing);
 
+// ── Static GLB alternative (no skeleton — whole-body transform only) ───────
+const glbGroup = new THREE.Group();
+glbGroup.visible = false;
+scene.add(glbGroup);
+let glbStatus = 'idle'; // idle | loading | ready | error
+const GLB_LOCAL = './men1.glb';
+const GLB_REMOTE = 'https://raw.githubusercontent.com/alisan477/Light-scheme-planner/main/men1.glb';
+
+function loadGLB() {
+  if (glbStatus === 'loading' || glbStatus === 'ready') return;
+  glbStatus = 'loading';
+  buildModelUI();
+  const loader = new GLTFLoader();
+  loader.load(GLB_LOCAL, onGLBLoaded, undefined, () => {
+    loader.load(GLB_REMOTE, onGLBLoaded, undefined, () => {
+      glbStatus = 'error';
+      buildModelUI();
+    });
+  });
+}
+
+function onGLBLoaded(gltf) {
+  const root = gltf.scene;
+  root.traverse(o => {
+    if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
+  });
+  const box = new THREE.Box3().setFromObject(root);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const scale = SUBJECT_HEIGHT / size.y;
+  root.scale.setScalar(scale);
+  root.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+  glbGroup.add(root);
+  glbStatus = 'ready';
+  buildModelUI();
+  updateScene();
+}
+
+function setModel(m) {
+  state.model = m;
+  if (m === 'glb') loadGLB();
+  buildModelUI();
+  updateScene();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Posing
 // ─────────────────────────────────────────────────────────────────────────────
@@ -719,8 +773,13 @@ function updateScene() {
 
   // Person
   const p = state.person;
+  const isGLB = state.model === 'glb';
   personGroup.position.set(p.x, p.lift, p.z);
   personGroup.rotation.y = THREE.MathUtils.degToRad(p.turn);
+  personGroup.visible = !isGLB;
+  glbGroup.position.copy(personGroup.position);
+  glbGroup.rotation.copy(personGroup.rotation);
+  glbGroup.visible = isGLB && glbStatus === 'ready';
   subjectRing.position.set(p.x, 0.006, p.z);
   applyPose();
   personGroup.updateMatrixWorld(true);
@@ -730,7 +789,7 @@ function updateScene() {
     const b = bones[dot.userData.joint];
     if (!b) continue;
     b.bone.getWorldPosition(dot.position);
-    dot.visible = state.joints;
+    dot.visible = state.joints && !isGLB;
     dot.material = dot.userData.joint === selectedJoint
       ? new THREE.MeshBasicMaterial({ color: 0xffa040, depthTest: false })
       : new THREE.MeshBasicMaterial({ color: 0x3570b8, depthTest: false, transparent: true, opacity: 0.85 });
@@ -990,6 +1049,27 @@ function refreshUI() {
 function buildModelUI() {
   const modelUI = $('modelUI');
   modelUI.replaceChildren();
+
+  const modelRow = document.createElement('div');
+  modelRow.className = 'preset-row';
+  modelRow.append(
+    button('Procedural (posable)', () => setModel('procedural'), state.model !== 'glb'),
+    button('GLB male (static)', () => setModel('glb'), state.model === 'glb'),
+  );
+  modelUI.append(modelRow);
+
+  if (state.model === 'glb') {
+    const note = document.createElement('p');
+    note.style.cssText = 'color:#999;font-size:12px;line-height:1.5';
+    note.textContent = glbStatus === 'loading' ? 'Loading men1.glb…'
+      : glbStatus === 'error' ? 'Could not load men1.glb (tried ./men1.glb and the GitHub raw URL).'
+      : glbStatus === 'ready' ? 'Static mesh — no skeleton. Joint posing and pose presets are unavailable; turn, raise and position still work.'
+      : 'Switch to GLB to load the model.';
+    modelUI.append(note);
+    slider(modelUI, 'Turn body', state.person, 'turn', -180, 180, 1, '°');
+    slider(modelUI, 'Raise / lower', state.person, 'lift', -1, 1, 0.01, ' m');
+    return;
+  }
 
   const presetRow = document.createElement('div');
   presetRow.className = 'preset-row';
@@ -1274,6 +1354,7 @@ buildLightPresets();
 refreshUI();
 onResize();
 updateScene();
+if (state.model === 'glb') loadGLB();
 </script>
 </body>
 </html>
