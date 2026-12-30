@@ -1,5 +1,7 @@
 # Light Scheme Planner
 
+**[Try the live web version → https://alisan477.github.io/Light-scheme-planner/](https://alisan477.github.io/Light-scheme-planner/)**
+
 A 3D lighting scheme planner for portrait photography. Position lights, camera,
 furniture and a human subject in a room, preview the shot through the camera,
 and export a top-down lighting plan.
@@ -14,9 +16,12 @@ Features:
 
 ## Run as a web app
 
-Serve this folder with any static file server and open `LightPlanner.html`,
-or open the file directly in a browser (the GLB model loads from GitHub when
-opened via `file://`).
+The easiest way is the **live version on GitHub Pages** (link at the top of this
+README) — it updates automatically whenever `main` changes.
+
+To run it yourself, serve this folder with any static file server and open
+`LightPlanner.html`, or open the file directly in a browser (the GLB model
+loads from GitHub when opened via `file://`).
 
 ## Run as a desktop app (Electron)
 
