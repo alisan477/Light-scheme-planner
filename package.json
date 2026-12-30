@@ -1,0 +1,35 @@
+{
+  "name": "light-scheme-planner",
+  "version": "1.0.0",
+  "description": "Lighting scheme planner with 3D human models and Rembrandt lighting presets",
+  "main": "main.js",
+  "author": "alisan477",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.alisan477.lightschemeplanner",
+    "productName": "Light Scheme Planner",
+    "files": [
+      "main.js",
+      "LightPlanner.html",
+      "men1.glb",
+      "vendor/**/*"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": ["nsis"]
+    },
+    "mac": {
+      "target": ["dmg"]
+    }
+  }
+}
