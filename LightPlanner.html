@@ -118,7 +118,8 @@ function defaultState() {
     person: { x: 0, z: 0, turn: 0, lift: 0 },
     pose: {},
     joints: true,
-    model: 'procedural',
+    model: 'glb',
+    modelExplicit: false,
     camera: cam,
     props: [],
     lights: [
@@ -141,7 +142,11 @@ function sanitize(raw) {
   d.fill = num(raw.fill, d.fill, 0, 1);
   d.wb = num(raw.wb, d.wb, 2500, 8000);
   d.joints = raw.joints !== false;
-  d.model = raw.model === 'glb' ? 'glb' : 'procedural';
+  // The GLB suit model is the default. A saved 'procedural' choice is only
+  // honored if the user explicitly picked it (modelExplicit flag), so existing
+  // saved setups migrate to the GLB automatically.
+  d.modelExplicit = raw.modelExplicit === true;
+  d.model = d.modelExplicit && raw.model === 'procedural' ? 'procedural' : 'glb';
   d.person = { x: num(p.x, 0, -6, 6), z: num(p.z, 0, -6, 6), turn: num(p.turn, 0, -180, 180), lift: num(p.lift, 0, -1, 1) };
   for (const j of Object.keys(JOINTS)) {
     const v = raw.pose?.[j];
@@ -323,16 +328,30 @@ const glbGroup = new THREE.Group();
 glbGroup.visible = false;
 scene.add(glbGroup);
 let glbStatus = 'idle'; // idle | loading | ready | error
+let glbProgress = 0;
 const GLB_LOCAL = './men1.glb';
 const GLB_REMOTE = 'https://raw.githubusercontent.com/alisan477/Light-scheme-planner/main/men1.glb';
+
+function glbNote() {
+  return document.getElementById('glb-note');
+}
 
 function loadGLB() {
   if (glbStatus === 'loading' || glbStatus === 'ready') return;
   glbStatus = 'loading';
+  glbProgress = 0;
   buildModelUI();
+  const onProgress = (e) => {
+    if (e.total) {
+      glbProgress = e.loaded / e.total;
+      const note = glbNote();
+      if (note) note.textContent = `Loading men1.glb… ${Math.round(glbProgress * 100)}%`;
+    }
+  };
   const loader = new GLTFLoader();
-  loader.load(GLB_LOCAL, onGLBLoaded, undefined, () => {
-    loader.load(GLB_REMOTE, onGLBLoaded, undefined, () => {
+  loader.load(GLB_LOCAL, onGLBLoaded, onProgress, () => {
+    // Local file unavailable (e.g. opened as a standalone HTML file) — try GitHub
+    loader.load(GLB_REMOTE, onGLBLoaded, onProgress, () => {
       glbStatus = 'error';
       buildModelUI();
     });
@@ -358,6 +377,7 @@ function onGLBLoaded(gltf) {
 
 function setModel(m) {
   state.model = m;
+  state.modelExplicit = true;
   if (m === 'glb') loadGLB();
   buildModelUI();
   updateScene();
@@ -878,12 +898,16 @@ function buildModelUI() {
 
   if (state.model === 'glb') {
     const note = document.createElement('p');
+    note.id = 'glb-note';
     note.style.cssText = 'color:#999;font-size:12px;line-height:1.5';
-    note.textContent = glbStatus === 'loading' ? 'Loading men1.glb…'
-      : glbStatus === 'error' ? 'Could not load men1.glb (tried ./men1.glb and the GitHub raw URL).'
-      : glbStatus === 'ready' ? 'Static mesh — no skeleton. Joint posing and pose presets are unavailable; turn, raise and position still work.'
+    note.textContent = glbStatus === 'loading' ? `Loading men1.glb… ${Math.round(glbProgress * 100)}%`
+      : glbStatus === 'error' ? 'Could not load men1.glb (tried ./men1.glb and the GitHub raw URL). Check your internet connection, or place men1.glb next to this HTML file.'
+      : glbStatus === 'ready' ? 'Man in suit (static mesh — no skeleton). Joint posing and pose presets are unavailable; turn, raise and position still work.'
       : 'Switch to GLB to load the model.';
     modelUI.append(note);
+    if (glbStatus === 'error') {
+      modelUI.append(button('Retry loading model', () => { glbStatus = 'idle'; loadGLB(); }));
+    }
     slider(modelUI, 'Turn body', state.person, 'turn', -180, 180, 1, '°');
     slider(modelUI, 'Raise / lower', state.person, 'lift', -1, 1, 0.01, ' m');
     return;
